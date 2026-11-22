@@ -26,7 +26,8 @@ package crs
 // ("not valid JSON — let CRS handle it"). Rule 213003 closes the gap: a body
 // that fails its declared parser scores as a critical match, unless the body was
 // cut short at the inspection window (INBOUND_DATA_ERROR), where the parse
-// failure is only the cut.
+// failure is only the cut. The same goes for multipart/form-data: Coraza stops
+// at the first part it cannot parse and a lenient upstream parser may read on.
 //
 // There is a second thing the old behaviour did by accident. Read as form
 // data, every XML body that opened with a DOCTYPE was cut into fields full of
@@ -63,12 +64,12 @@ SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json(?:\s*;.*)?$" \
 `
 
 const barbacanaBodyParseRules = `
-SecRule REQBODY_PROCESSOR "@rx ^(?:JSON|XML)$" \
+SecRule REQBODY_PROCESSOR "@rx ^(?:JSON|XML|MULTIPART)$" \
     "id:213003,\
     phase:2,\
     block,\
     t:none,\
-    msg:'Request body is not valid for its declared Content-Type (JSON or XML)',\
+    msg:'Request body is not valid for its declared Content-Type (JSON, XML or multipart)',\
     logdata:'%{REQBODY_PROCESSOR} body failed to parse: %{REQBODY_PROCESSOR_ERROR_MSG}',\
     tag:'application-multi',\
     tag:'language-multi',\

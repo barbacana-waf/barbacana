@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"fmt"
+	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -26,6 +27,7 @@ const (
 	MultipartFileLimit       = "file-upload-limits-max-file-count"
 	MultipartFileSize        = "file-upload-limits-max-file-size"
 	MultipartAllowedTypes    = "file-upload-limits-allowed-types"
+	MalformedBody            = "http-compliance-malformed-body"
 	MultipartDoubleExtension = "file-upload-limits-double-extension"
 )
 
@@ -46,14 +48,14 @@ func (mv *MultipartValidator) Validate(ctx context.Context, r *http.Request) pro
 	}
 
 	ct := r.Header.Get("Content-Type")
-	mediaType, params, err := mime.ParseMediaType(ct)
-	if err != nil || mediaType != "multipart/form-data" {
+	if protections.ClassifyMediaType(ct) != protections.MediaMultipart {
 		return protections.Allow()
 	}
+	_, params, _ := mime.ParseMediaType(ct)
 
 	boundary := params["boundary"]
 	if boundary == "" {
-		return protections.Allow()
+		return mv.malformed("multipart/form-data without a boundary")
 	}
 
 	reader := multipart.NewReader(r.Body, boundary)
@@ -62,8 +64,13 @@ func (mv *MultipartValidator) Validate(ctx context.Context, r *http.Request) pro
 
 	for {
 		part, err := reader.NextPart()
-		if err != nil {
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			// Parts after the broken one would never be inspected, while a
+			// more lenient parser behind the WAF may still read them.
+			return mv.malformed(fmt.Sprintf("multipart body does not parse: %v", err))
 		}
 
 		filename := part.FileName()
@@ -139,6 +146,15 @@ func (mv *MultipartValidator) Validate(ctx context.Context, r *http.Request) pro
 	return protections.Allow()
 }
 
+// malformed blocks a multipart body that does not parse, unless the leaf is
+// disabled for the route.
+func (mv *MultipartValidator) malformed(reason string) protections.Decision {
+	if protections.IsDisabled(MalformedBody, mv.cfg.Disable) {
+		return protections.Allow()
+	}
+	return protections.Block(MalformedBody, reason)
+}
+
 func hasDoubleExtension(filename string) bool {
 	// "shell.php.jpg" has two dots -> double extension.
 	base := filepath.Base(filename)
@@ -170,10 +186,9 @@ func isTypeAllowed(ct string, allowed []string) bool {
 	}
 	base = strings.ToLower(base)
 	for _, a := range allowed {
-		if strings.ToLower(a) == base {
+		if a == base {
 			return true
 		}
 	}
 	return false
 }
-

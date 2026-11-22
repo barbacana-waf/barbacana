@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A request body that cannot be read (for example a chunked body with an invalid chunk-size line) is now rejected with 400 in every mode instead of being forwarded without body inspection, and reported as `http-compliance-malformed-body`. `waf_body_inspection_skipped_total` now counts these rejections.
+- Content-Type is parsed once and classified case-insensitively by every body check, and a request has a body when its framing says so, whatever the method: `Application/XML` no longer skips the XXE guard, a `DELETE` with a body is subject to `accept.content_types`, and an unparseable Content-Type on a request with a body is rejected with 415.
+- A multipart body that does not parse (malformed part, missing boundary or closing boundary) is now blocked under `http-compliance-malformed-body`, natively and by CRS rule 213003, instead of being allowed with the parts after the broken one uninspected.
 
 ## [0.10.2] - 2026-11-15
 

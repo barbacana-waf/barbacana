@@ -143,3 +143,30 @@ func TestHasDoubleExtension(t *testing.T) {
 func init() {
 	_ = strings.TrimSpace // prevent unused import
 }
+
+func TestMultipartMalformedBlocked(t *testing.T) {
+	const ct = "multipart/form-data; boundary=XB"
+	bad := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\nnot a header\r\n\r\nx\r\n" +
+		"--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nok\r\n--XB--\r\n"
+	for name, tt := range map[string]struct{ ct, body string }{
+		"malformed header":   {ct, bad},
+		"no boundary":        {"multipart/form-data", "--XB\r\n\r\nx\r\n--XB--\r\n"},
+		"missing terminator": {ct, "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mv := NewMultipartValidator(multipartCfg())
+			r := httptest.NewRequest("POST", "/upload", strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", tt.ct)
+			if d := mv.Validate(context.Background(), r); !d.Block || d.Protection != MalformedBody {
+				t.Errorf("got %+v, want a %s block", d, MalformedBody)
+			}
+			cfg := multipartCfg()
+			cfg.Disable = map[string]bool{MalformedBody: true}
+			r = httptest.NewRequest("POST", "/upload", strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", tt.ct)
+			if d := NewMultipartValidator(cfg).Validate(context.Background(), r); d.Block {
+				t.Errorf("disabled leaf still blocked: %+v", d)
+			}
+		})
+	}
+}

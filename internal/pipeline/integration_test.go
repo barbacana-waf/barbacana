@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1206,14 +1207,11 @@ func (s *shortThenErrReader) Read(p []byte) (int, error) {
 	return 0, errors.New("connection reset by peer")
 }
 
-// TestIntegration_BodyBufferFailureIsCountedAndPreserved covers the
-// fail-open path: when the body cannot be buffered there is nothing to
-// inspect, so the request reaches the upstream with no body rule having
-// run. That must not happen quietly — it is counted in
-// waf_body_inspection_skipped_total — and the bytes already read off the
-// wire must still reach the upstream rather than being dropped.
-func TestIntegration_BodyBufferFailureIsCountedAndPreserved(t *testing.T) {
-	const routeID = "body-buffer-failure-test"
+// TestIntegration_BodyReadFailureRejected: a body that cannot be read is a
+// broken message. It is answered with 400, counted in
+// waf_body_inspection_skipped_total, and never reaches the upstream.
+func TestIntegration_BodyReadFailureRejected(t *testing.T) {
+	const routeID = "body-read-failure-test"
 	res := testResolved(routeID, false, nil)
 	h := provisionHandler(t, res)
 
@@ -1227,20 +1225,21 @@ func TestIntegration_BodyBufferFailureIsCountedAndPreserved(t *testing.T) {
 	r.ContentLength = -1
 	rec := httptest.NewRecorder()
 
-	var forwarded []byte
+	reached := false
 	upstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		forwarded, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
+		reached = true
 		return nil
 	})
 	h.ServeHTTP(rec, r, upstream)
 
-	if got := testutil.ToFloat64(metrics.BodyInspectionSkippedTotal.WithLabelValues(routeID)); got != before+1 {
-		t.Errorf("waf_body_inspection_skipped_total = %v, want %v: a request forwarded without body inspection must be counted",
-			got, before+1)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", rec.Code)
 	}
-	if string(forwarded) != `{"a":1}` {
-		t.Errorf("upstream received %q, want the bytes already read off the wire to be preserved", forwarded)
+	if reached {
+		t.Error("upstream was called")
+	}
+	if got := testutil.ToFloat64(metrics.BodyInspectionSkippedTotal.WithLabelValues(routeID)); got != before+1 {
+		t.Errorf("waf_body_inspection_skipped_total = %v, want %v", got, before+1)
 	}
 }
 
@@ -1301,4 +1300,204 @@ func TestIntegration_LargeUploadPasses(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+}
+
+// serveRawChunked runs the handler behind a real httptest.Server (which does
+// its own body framing, unlike httptest.NewRequest), sends raw as the request
+// bytes over TCP and returns the status code and whether the upstream saw it.
+func serveRawChunked(t *testing.T, h *Handler, raw string) (status int, reached bool, forwarded string) {
+	t.Helper()
+	var got []byte
+	upstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached = true
+		got, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = h.ServeHTTP(w, r, upstream)
+	}))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, raw); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("reading response: %v", err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode, reached, string(got)
+}
+
+// A chunked body whose first chunk carries a complete attack and whose next
+// chunk-size line is invalid used to skip body inspection and be forwarded as a
+// well-formed request. It is a broken message: 400 in every mode, and the
+// upstream is never called.
+func TestIntegration_MalformedChunkedBodyRejected(t *testing.T) {
+	const payload = "q=1' OR '1'='1' UNION SELECT user,pass FROM t--"
+	head := "POST /api/data HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n" +
+		"Content-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+	chunk := fmt.Sprintf("%x\r\n%s\r\n", len(payload), payload)
+
+	t.Run("well-formed attack is blocked", func(t *testing.T) {
+		h := provisionHandler(t, testResolved("malformed-chunk-control", false, nil))
+		status, reached, _ := serveRawChunked(t, h, head+chunk+"0\r\n\r\n")
+		if status != http.StatusForbidden || reached {
+			t.Fatalf("control: status %d, upstream reached %v; want 403 and false", status, reached)
+		}
+	})
+
+	for _, tt := range []struct {
+		name       string
+		detectOnly bool
+		disable    []string
+	}{
+		{name: "blocking"},
+		{name: "detect-only", detectOnly: true},
+		{name: "all body leaves disabled", disable: []string{request.MaxBodySize}},
+	} {
+		t.Run("malformed "+tt.name, func(t *testing.T) {
+			h := provisionHandler(t, testResolved("malformed-chunk-"+tt.name, tt.detectOnly, tt.disable))
+			status, reached, forwarded := serveRawChunked(t, h, head+chunk+"zz\r\n")
+			if status != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", status)
+			}
+			if reached {
+				t.Errorf("upstream was called with %q", forwarded)
+			}
+		})
+	}
+}
+
+// The same request must get the same decision whatever the case of its
+// Content-Type: the native guards used to match the raw header,
+// case-sensitively, while Coraza and admission lowercased it.
+func TestIntegration_MediaTypeCaseInsensitive(t *testing.T) {
+	const xxe = `<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><a>&x;</a>`
+	const deepJSON = `{"a":{"b":{"c":{"d":{"e":"deep"}}}}}`
+	var mp bytes.Buffer
+	mpType := multipartWriter(&mp, "shell.php.jpg", "image/jpeg", []byte("fake image content"))
+	mpBody := mp.String()
+
+	send := func(t *testing.T, h *Handler, method, ct, body string) int {
+		r := httptest.NewRequest(method, "http://example.com/api/data", strings.NewReader(body))
+		r.Header.Set("Host", "example.com")
+		r.Header.Set("Content-Type", ct)
+		r.Header.Set("User-Agent", "Mozilla/5.0")
+		r.ContentLength = int64(len(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r, upstreamHandler)
+		return rec.Code
+	}
+
+	for _, tt := range []struct {
+		name, ct, body string
+	}{
+		{"xxe lower", "application/xml", xxe},
+		{"xxe upper", "APPLICATION/XML", xxe},
+		{"xxe mixed with parameter", "Text/Xml; charset=utf-8", xxe},
+		{"json depth lower", "application/json", deepJSON},
+		{"json depth upper", "application/JSON", deepJSON},
+		{"json depth +json mixed", "application/vnd.api+Json; charset=utf-8", deepJSON},
+		{"multipart lower", mpType, mpBody},
+		{"multipart mixed", strings.Replace(mpType, "multipart/form-data", "Multipart/Form-Data", 1), mpBody},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res := testResolved("media-case-"+tt.name, false, nil)
+			res.Inspection.JSONDepth = 3
+			h := provisionHandler(t, res)
+			if got := send(t, h, "POST", tt.ct, tt.body); got != http.StatusForbidden {
+				t.Errorf("status = %d, want 403", got)
+			}
+		})
+	}
+
+	t.Run("a parameter that mentions json does not select the JSON checks", func(t *testing.T) {
+		// Run the stage directly: CRS rule 920470 rejects text/plain.
+		res := testResolved("media-param-json", false, nil)
+		res.Inspection.JSONDepth = 3
+		h := provisionHandler(t, res)
+		r := httptest.NewRequest("POST", "http://example.com/api/data", strings.NewReader(deepJSON))
+		r.Header.Set("Content-Type", "text/plain; note=json")
+		if out := h.runJSONXMLBody(context.Background(), httptest.NewRecorder(), r, []byte(deepJSON), newAuditCollector()); out.block.Block {
+			t.Errorf("JSON depth check ran for text/plain: %+v", out.block)
+		}
+		r.Header.Set("Content-Type", "application/JSON")
+		if out := h.runJSONXMLBody(context.Background(), httptest.NewRecorder(), r, []byte(deepJSON), newAuditCollector()); !out.block.Block {
+			t.Error("JSON depth check did not run for application/JSON")
+		}
+	})
+
+	t.Run("DELETE with an XML body on a JSON-only route", func(t *testing.T) {
+		res := testResolved("media-delete-xml", false, nil)
+		res.Accept.ContentTypes = []string{"application/json"}
+		res.RunXMLParser, res.RunMultipartParser, res.RunFormParser = false, false, false
+		h := provisionHandler(t, res)
+		if got := send(t, h, "DELETE", "application/xml", xxe); got != http.StatusUnsupportedMediaType {
+			t.Errorf("status = %d, want 415", got)
+		}
+	})
+}
+
+// A multipart body that does not parse used to fail open: both the native
+// validator and Coraza gave up at the broken part and the parts after it were
+// never inspected, while a lenient upstream parser keeps reading.
+func TestIntegration_MalformedMultipartBlocked(t *testing.T) {
+	const ct = "multipart/form-data; boundary=XB"
+	// First part: a header line without a colon. Second part: an attack.
+	malformed := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\nthis line is not a header\r\n\r\nx\r\n" +
+		"--XB\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' OR '1'='1' UNION SELECT user,pass FROM t--\r\n--XB--\r\n"
+	noBoundary := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--XB--\r\n"
+	unterminated := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n"
+
+	send := func(t *testing.T, h *Handler, ct, body string) int {
+		r := httptest.NewRequest("POST", "http://example.com/upload", strings.NewReader(body))
+		r.Header.Set("Host", "example.com")
+		r.Header.Set("Content-Type", ct)
+		r.Header.Set("User-Agent", "Mozilla/5.0")
+		r.ContentLength = int64(len(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r, upstreamHandler)
+		return rec.Code
+	}
+
+	for _, tt := range []struct {
+		name, ct, body string
+	}{
+		{"malformed part header", ct, malformed},
+		{"no boundary", "multipart/form-data", noBoundary},
+		{"missing closing boundary", ct, unterminated},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := provisionHandler(t, testResolved("malformed-mp-"+tt.name, false, nil))
+			if got := send(t, h, tt.ct, tt.body); got != http.StatusForbidden {
+				t.Errorf("status = %d, want 403", got)
+			}
+		})
+	}
+
+	t.Run("leaf disabled lets it through", func(t *testing.T) {
+		h := provisionHandler(t, testResolved("malformed-mp-disabled", false, []string{"http-compliance-malformed-body"}))
+		if got := send(t, h, ct, unterminated); got != http.StatusOK {
+			t.Errorf("status = %d, want 200", got)
+		}
+	})
+
+	t.Run("body cut at the inspection window is not malformed", func(t *testing.T) {
+		res := testResolved("malformed-mp-window", false, []string{"resource-limits-max-inspection-size"})
+		res.Inspection.MaxInspectSize = 1024
+		res.Inspection.MaxMemoryBuffer = 1024
+		h := provisionHandler(t, res)
+		body := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n" + strings.Repeat("x", 8192) + "\r\n--XB--\r\n"
+		if got := send(t, h, ct, body); got != http.StatusOK {
+			t.Errorf("status = %d, want 200", got)
+		}
+	})
 }

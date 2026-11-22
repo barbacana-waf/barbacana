@@ -36,41 +36,42 @@ import (
 // handler.go). r.ContentLength is left at -1 on purpose, as CRS's protocol
 // rules (920180/920181) reason about it.
 //
-// A read error yields no body and the request goes on uninspected (fail-open),
-// with the bytes already read put back in front of the remainder. It is
-// logged and counted (waf_body_inspection_skipped_total).
-func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, oversized bool) {
+// A read error (for example an invalid chunk-size line) is returned: the
+// message is broken, so the handler answers 400 in every mode and the request
+// goes no further. It is logged and counted (waf_body_inspection_skipped_total).
+func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, oversized bool, err error) {
 	if r.Body == nil || r.ContentLength == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	maxBodySize := h.resolved.Accept.MaxBodySize
-	orig := r.Body
-
-	// bufferFailed returns the "could not inspect" result, having first
-	// restored the bytes already consumed from orig.
-	bufferFailed := func(read []byte, err error) ([]byte, bool) {
-		slog.WarnContext(ctx, "request body could not be buffered; forwarding without body inspection",
-			"err", err.Error())
-		metrics.BodyInspectionSkippedTotal.WithLabelValues(h.resolved.ID).Inc()
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), orig))
-		return nil, false
-	}
 
 	if r.ContentLength > 0 {
-		body, err := io.ReadAll(orig)
-		if err != nil {
-			return bufferFailed(body, err)
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		return body, false
+		body, err = io.ReadAll(r.Body)
+	} else {
+		body, err = io.ReadAll(io.LimitReader(r.Body, maxBodySize+1))
 	}
-
-	body, err := io.ReadAll(io.LimitReader(orig, maxBodySize+1))
 	if err != nil {
-		return bufferFailed(body, err)
+		slog.WarnContext(ctx, "request body could not be read; rejecting the request", "err", err.Error())
+		metrics.BodyInspectionSkippedTotal.WithLabelValues(h.resolved.ID).Inc()
+		return nil, false, err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	return body, int64(len(body)) > maxBodySize
+	return body, r.ContentLength < 0 && int64(len(body)) > maxBodySize, nil
+}
+
+// runBodyUnreadable answers 400 for a body that could not be read, whatever the
+// mode and even with the leaf disabled: it is a broken message that can be
+// neither inspected nor forwarded. It is reported under the catalog's
+// malformed-body leaf, the closest canonical name.
+func (h *Handler) runBodyUnreadable(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	d := protections.Decision{
+		Block:      true,
+		Protection: request.MalformedBody,
+		Reason:     "request body could not be read",
+		Status:     http.StatusBadRequest,
+	}
+	ac.addDecision(d)
+	return stageOutcome{block: d}
 }
 
 func (h *Handler) blockingMode() bool { return h.resolved.Mode != config.ModeDetect }
@@ -199,8 +200,8 @@ func (h *Handler) runJSONXMLBody(ctx context.Context, w http.ResponseWriter, r *
 	if len(body) == 0 {
 		return stageOutcome{}
 	}
-	ct := r.Header.Get("Content-Type")
-	if strings.Contains(ct, "json") {
+	kind := protections.ClassifyMediaType(r.Header.Get("Content-Type"))
+	if kind == protections.MediaJSON {
 		if d := h.reqValidator.ValidateJSONBody(ctx, body); d.Block {
 			ac.addDecision(d)
 			if h.blockingMode() {
@@ -209,7 +210,7 @@ func (h *Handler) runJSONXMLBody(ctx context.Context, w http.ResponseWriter, r *
 			slog.DebugContext(ctx, "detect-only: JSON body", "protection", d.Protection, "reason", d.Reason)
 		}
 	}
-	if strings.Contains(ct, "xml") {
+	if kind == protections.MediaXML {
 		if d := h.reqValidator.ValidateXMLBody(ctx, body); d.Block {
 			ac.addDecision(d)
 			if h.blockingMode() {
@@ -228,7 +229,7 @@ func (h *Handler) runMultipart(ctx context.Context, w http.ResponseWriter, r *ht
 	if !h.resolved.RunMultipartParser || len(body) == 0 {
 		return stageOutcome{}
 	}
-	if !strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if protections.ClassifyMediaType(r.Header.Get("Content-Type")) != protections.MediaMultipart {
 		return stageOutcome{}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))

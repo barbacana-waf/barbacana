@@ -481,7 +481,7 @@ the inject map carries the value.
 
 - If empty (default), all parsers are active.
 - If set to `[application/json]`, only the JSON parser runs. XML parsing, multipart parsing, and form-urlencoded parsing are all skipped. XML-related inspection knobs (`xml_depth`, `xml_entities`) have no effect.
-- A POST with a Content-Type not in the accept list is rejected with `415 Unsupported Media Type`.
+- A request with a body (any method, decided by its framing) whose Content-Type is not in the accept list, or cannot be parsed, is rejected with `415 Unsupported Media Type`. Media types are compared case-insensitively, ignoring parameters; configured values are lowercased when the config is resolved.
 - The `multipart` section is only active if `content_types` includes `multipart/form-data`.
 
 This is both a security control (rejecting unexpected content types) and a performance optimization (skipping unnecessary parsers).

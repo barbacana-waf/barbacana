@@ -176,7 +176,7 @@ func groupRequestValidation() Group {
 				WhatItDoes: "Host header required; returns 400 on violation.",
 				WhyDisable: "Disable for legacy clients without Host header (HTTP/1.0 only)."},
 			{ID: "request-validation-require-content-type", Default: On, CWE: []int{20}, RuleIDs: []string{"native"}, Status: 415,
-				WhatItDoes: "Content-Type required for POST/PUT/PATCH; returns 415 on violation.",
+				WhatItDoes: "A request that carries a body (any method) must declare a parseable Content-Type; returns 415 when it is missing or malformed, or not in accept.content_types.",
 				WhyDisable: "Disable for routes that accept bodies without content-type. Rare."},
 			{ID: "request-validation-slow-clients", Default: On, CWE: []int{400}, RuleIDs: []string{"native"},
 				WhatItDoes: "Partially enforced: applies to every route and cannot be disabled, and slow bodies are not limited because protocol.slow_request_min_rate_bps is not applied yet. Slow-request DoS protection — drops connections that do not finish sending headers within protocol.slow_request_header_timeout (Slowloris).",

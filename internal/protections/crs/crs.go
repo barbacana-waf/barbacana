@@ -53,6 +53,7 @@ type Engine struct {
 const (
 	maxInspectSizeLeaf       = "resource-limits-max-inspection-size"
 	php2shellPartHeadersLeaf = "php-php2shell-part-headers"
+	malformedBodyLeaf        = "http-compliance-malformed-body"
 )
 
 // NewEngine creates a Coraza WAF for a resolved route. It loads the embedded
@@ -373,13 +374,19 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 			// changes how CRS 920180/920181 reason about smuggling.
 			body, err = io.ReadAll(r.Body)
 		}
-		// Put back what was read. Usually the pipeline holds its own copy
-		// and restores r.Body itself, but not always: when buffering the
-		// body failed it hands us the only remaining copy, and reading it
-		// here would otherwise empty the request before it reaches the
-		// upstream. Evaluate inspects; it does not consume.
+		if err != nil {
+			// An unreadable body cannot be inspected; never evaluate the
+			// rest of the request as if it had none.
+			return EvaluationResult{Decisions: []protections.Decision{{
+				Block:      true,
+				Protection: malformedBodyLeaf,
+				Reason:     "request body could not be read",
+				Status:     http.StatusBadRequest,
+			}}}
+		}
+		// Put back what was read: Evaluate inspects; it does not consume.
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		if err == nil && len(body) > 0 {
+		if len(body) > 0 {
 			inspect, decisions, blockNow := e.fitToWindow(r.Header.Get("Content-Type"), body)
 			oversize = decisions
 			if blockNow {

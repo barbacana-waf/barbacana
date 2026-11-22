@@ -229,3 +229,56 @@ func TestXMLExternalEntitiesLeafCanBeDisabled(t *testing.T) {
 		t.Errorf("blocked with the leaf disabled: %+v", d)
 	}
 }
+
+func TestXMLExternalEntityRunsWithoutXMLParser(t *testing.T) {
+	cfg := testCfg()
+	cfg.RunXMLParser = false
+	v := NewValidator(cfg)
+	xxe := `<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><a>&x;</a>`
+	d := v.ValidateXMLBody(context.Background(), []byte(xxe))
+	if !d.Block || d.Protection != XMLExternalEntity {
+		t.Errorf("expected XXE block even when the XML parser is off, got: %+v", d)
+	}
+}
+
+func TestContentTypeGatingAppliesToAnyMethodWithBody(t *testing.T) {
+	cfg := testCfg()
+	cfg.Accept.ContentTypes = []string{"application/json"}
+	v := NewValidator(cfg)
+	for _, method := range []string{"DELETE", "GET", "POST"} {
+		r := httptest.NewRequest(method, "/", strings.NewReader("<xml/>"))
+		r.Header.Set("Content-Type", "Application/XML")
+		r.ContentLength = 6
+		if d := v.ValidateRequest(context.Background(), r); !d.Block || d.Protection != RequireContentType {
+			t.Errorf("%s with an XML body on a JSON-only route: got %+v, want 415 block", method, d)
+		}
+		// No body: nothing to gate.
+		r = httptest.NewRequest(method, "/", nil)
+		r.Header.Set("Content-Type", "application/xml")
+		if d := v.ValidateRequest(context.Background(), r); d.Block {
+			t.Errorf("%s without a body was blocked: %+v", method, d)
+		}
+	}
+}
+
+func TestContentTypeAllowlistIsCaseInsensitive(t *testing.T) {
+	cfg := testCfg()
+	cfg.Accept.ContentTypes = []string{"application/json"}
+	v := NewValidator(cfg)
+	r := httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+	r.Header.Set("Content-Type", "Application/JSON; charset=utf-8")
+	r.ContentLength = 2
+	if d := v.ValidateRequest(context.Background(), r); d.Block {
+		t.Errorf("mixed-case allowed type was blocked: %+v", d)
+	}
+}
+
+func TestUnparseableContentTypeRejected(t *testing.T) {
+	v := NewValidator(testCfg())
+	r := httptest.NewRequest("POST", "/", strings.NewReader("x"))
+	r.Header.Set("Content-Type", "application/json; =bad")
+	r.ContentLength = 1
+	if d := v.ValidateRequest(context.Background(), r); !d.Block || d.Protection != RequireContentType {
+		t.Errorf("unparseable Content-Type with a body: got %+v, want %s block", d, RequireContentType)
+	}
+}

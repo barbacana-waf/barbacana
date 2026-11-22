@@ -114,21 +114,26 @@ func (v *Validator) ValidateRequest(ctx context.Context, r *http.Request) protec
 		}
 	}
 
-	// Content-type gating.
-	if len(v.cfg.Accept.ContentTypes) > 0 && hasBody(r) {
+	// Content-type gating. A request has a body when its framing says so,
+	// whatever the method.
+	if hasBody(r) {
 		ct := r.Header.Get("Content-Type")
-		if ct != "" && !v.isContentTypeAllowed(ct) {
+		if ct == "" {
+			// With an undeclared length (chunked, HTTP/2 without END_STREAM)
+			// the framing does not say whether a body follows; bodiless GETs
+			// arrive this way. ValidateUndeclaredBody decides once it is read.
+			if r.ContentLength > 0 && !protections.IsDisabled(RequireContentType, disabled) {
+				return protections.Block(RequireContentType, "request with a body but no Content-Type")
+			}
+		} else if base, err := protections.MediaType(ct); err != nil {
+			if !protections.IsDisabled(RequireContentType, disabled) || len(v.cfg.Accept.ContentTypes) > 0 {
+				return protections.Block(RequireContentType, fmt.Sprintf("unparseable Content-Type %q", ct))
+			}
+		} else if len(v.cfg.Accept.ContentTypes) > 0 && !v.isContentTypeAllowed(base) {
 			return protections.Decision{
 				Block: true, Protection: RequireContentType,
 				Reason: fmt.Sprintf("content type %q not allowed", ct),
 			}
-		}
-	}
-
-	// Require content type for methods with body.
-	if !protections.IsDisabled(RequireContentType, disabled) {
-		if hasBody(r) && r.Header.Get("Content-Type") == "" {
-			return protections.Block(RequireContentType, "POST/PUT/PATCH without Content-Type")
 		}
 	}
 
@@ -167,16 +172,17 @@ func (v *Validator) ValidateJSONBody(ctx context.Context, body []byte) protectio
 
 // ValidateXMLBody checks XML depth and entity expansion limits.
 func (v *Validator) ValidateXMLBody(ctx context.Context, body []byte) protections.Decision {
-	if !v.cfg.RunXMLParser {
-		return protections.Allow()
-	}
-
+	// The external-entity check does not depend on the route's parser
+	// setting: Coraza parses any XML media type with its XML processor.
 	disabled := v.cfg.Disable
 	if !protections.IsDisabled(XMLExternalEntity, disabled) && xmlExternalEntity.Match(body) {
 		return protections.Decision{
 			Block: true, Protection: XMLExternalEntity,
 			Reason: "XML body declares an external DOCTYPE or SYSTEM/PUBLIC entity",
 		}
+	}
+	if !v.cfg.RunXMLParser {
+		return protections.Allow()
 	}
 	if !protections.IsDisabled(XMLDepthLimit, disabled) || !protections.IsDisabled(XMLEntityExpansion, disabled) {
 		depth, entities, err := analyzeXML(body)
@@ -208,23 +214,31 @@ func (v *Validator) isMethodAllowed(method string) bool {
 	return false
 }
 
-func (v *Validator) isContentTypeAllowed(ct string) bool {
-	// Normalize: strip parameters like charset.
-	base := ct
-	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
-		base = strings.TrimSpace(ct[:idx])
-	}
-	base = strings.ToLower(base)
+// isContentTypeAllowed reports whether base, a lowercase media type, is in the
+// route's allowlist (lowercased when the config is resolved).
+func (v *Validator) isContentTypeAllowed(base string) bool {
 	for _, allowed := range v.cfg.Accept.ContentTypes {
-		if strings.ToLower(allowed) == base {
+		if allowed == base {
 			return true
 		}
 	}
 	return false
 }
 
+// ValidateUndeclaredBody is the require-content-type check for a request of
+// undeclared length, run once the body is buffered: only then is it known
+// whether there is a body to declare a type for.
+func (v *Validator) ValidateUndeclaredBody(r *http.Request, body []byte) protections.Decision {
+	if r.ContentLength >= 0 || len(body) == 0 || r.Header.Get("Content-Type") != "" ||
+		protections.IsDisabled(RequireContentType, v.cfg.Disable) {
+		return protections.Allow()
+	}
+	return protections.Block(RequireContentType, "request with a body but no Content-Type")
+}
+
+// hasBody reports whether the request's framing says it may carry a body.
 func hasBody(r *http.Request) bool {
-	return r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH"
+	return r.ContentLength != 0
 }
 
 func analyzeJSON(data []byte) (maxDepth, keyCount int, err error) {
@@ -314,4 +328,3 @@ func analyzeXML(data []byte) (maxDepth, entityCount int, err error) {
 	}
 	return maxDepth, entityCount, nil
 }
-

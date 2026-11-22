@@ -188,8 +188,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	for _, s := range stages {
 		if s.needsBody && !bodyBuffered {
 			var oversized bool
-			body, oversized = h.readBody(ctx, r)
+			var err error
+			body, oversized, err = h.readBody(ctx, r)
 			bodyBuffered = true
+			if err != nil {
+				h.runStage(ctx, w, r, reqID, ac, nil, stage{name: "request-validation", run: h.runBodyUnreadable})
+				return nil
+			}
 			// Catches the chunked / undeclared-Content-Length case that
 			// runRequestValidation's own check (ContentLength > 0 gated)
 			// cannot see, since it runs before the body is read. The body

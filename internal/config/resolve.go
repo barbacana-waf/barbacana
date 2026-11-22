@@ -292,7 +292,7 @@ func resolveResponseHeaders(route *ResponseHeaderCfg, global *ResponseHeaderCfg)
 func resolveAccept(a AcceptCfg) (ResolvedAccept, error) {
 	var ra ResolvedAccept
 	ra.Methods = a.Methods
-	ra.ContentTypes = a.ContentTypes
+	ra.ContentTypes = lowerTrim(a.ContentTypes)
 	var err error
 	ra.MaxBodySize, err = parseByteSize(a.MaxBodySize)
 	if err != nil {
@@ -341,7 +341,7 @@ func resolveMultipart(m MultipartCfg) (ResolvedMultipart, error) {
 		return rm, fmt.Errorf("multipart.file_size: %w", err)
 	}
 	rm.FileSize = bs
-	rm.AllowedTypes = m.AllowedTypes
+	rm.AllowedTypes = lowerTrim(m.AllowedTypes)
 	rm.DoubleExtension = *m.DoubleExtension
 	return rm, nil
 }
@@ -385,6 +385,19 @@ func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
 		out[k] = v
+	}
+	return out
+}
+
+// lowerTrim returns a copy of types, trimmed and lowercased: media types are
+// compared case-insensitively, against a lowercased request value.
+func lowerTrim(types []string) []string {
+	if types == nil {
+		return nil
+	}
+	out := make([]string, len(types))
+	for i, t := range types {
+		out[i] = strings.ToLower(strings.TrimSpace(t))
 	}
 	return out
 }
