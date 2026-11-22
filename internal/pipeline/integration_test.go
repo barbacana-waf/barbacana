@@ -116,7 +116,9 @@ func testResolved(id string, detectOnly bool, disable []string) config.Resolved 
 // provisionHandler creates a provisioned handler for testing.
 func provisionHandler(t *testing.T, res config.Resolved) *Handler {
 	t.Helper()
-	RegisterConfigs([]config.Resolved{res})
+	if err := RegisterConfigs([]config.Resolved{res}); err != nil {
+		t.Fatal(err)
+	}
 	h := &Handler{RouteID: res.ID}
 	if err := h.Provision(caddyCtx()); err != nil {
 		t.Fatalf("provision handler: %v", err)

@@ -49,13 +49,26 @@ func validate(c *Config) error {
 	validateAuditLog(&c.AuditLog, &errs)
 
 	seenIDs := map[string]bool{}
+	effective := map[string]int{}
 	for i, r := range c.Routes {
 		prefix := fmt.Sprintf("routes[%d]", i)
 		if r.ID != "" {
 			prefix = fmt.Sprintf("route %q", r.ID)
 		}
 		validateRoute(i, r, prefix, allNames, seenIDs, &errs)
+		// Routes that share an effective ID would share one policy. Two
+		// explicit duplicates are already reported by validateRoute.
+		id := EffectiveID(r)
+		if j, dup := effective[id]; dup {
+			if r.ID == "" || c.Routes[j].ID == "" {
+				add(fmt.Sprintf("routes[%d] and routes[%d] both resolve to route id %q; set an explicit id on the routes", j, i, id))
+			}
+		} else {
+			effective[id] = i
+		}
 	}
+
+	validateRouteShadowing(c.Routes, &errs)
 
 	if len(errs) == 0 {
 		return nil

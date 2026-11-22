@@ -160,9 +160,8 @@ func TestCompileMode1SingleHost(t *testing.T) {
 	server := got["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["proxy"].(map[string]any)
 
 	listen := server["listen"].([]any)
-	want := map[string]bool{":443": true, ":80": true}
-	if len(listen) != 2 || !want[listen[0].(string)] || !want[listen[1].(string)] {
-		t.Errorf("mode 1 listen = %v, want [:443 :80]", listen)
+	if len(listen) != 1 || listen[0] != ":443" {
+		t.Errorf("mode 1 listen = %v, want [:443] (Caddy adds the :80 redirect server)", listen)
 	}
 	if _, disabled := server["automatic_https"]; disabled {
 		t.Error("mode 1 must not disable automatic_https")
@@ -194,10 +193,10 @@ func TestCompileMode1HostList(t *testing.T) {
 	}
 	server := got["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["proxy"].(map[string]any)
 	routes := server["routes"].([]any)
-	if len(routes) != 2 {
-		t.Fatalf("want 2 routes, got %d", len(routes))
+	if len(routes) != 3 {
+		t.Fatalf("want 2 routes plus the terminal 404 route, got %d", len(routes))
 	}
-	for i, rt := range routes {
+	for i, rt := range routes[:2] {
 		match := rt.(map[string]any)["match"].([]any)[0].(map[string]any)
 		hosts, _ := match["host"].([]any)
 		if len(hosts) != 2 || hosts[0] != "example.com" || hosts[1] != "example.io" {
@@ -232,8 +231,8 @@ func TestCompileMode2MultiHost(t *testing.T) {
 	}
 	server := got["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["proxy"].(map[string]any)
 	listen := server["listen"].([]any)
-	if len(listen) != 2 {
-		t.Errorf("mode 2 listen = %v, want [:443 :80]", listen)
+	if len(listen) != 1 || listen[0] != ":443" {
+		t.Errorf("mode 2 listen = %v, want [:443]", listen)
 	}
 	if _, disabled := server["automatic_https"]; disabled {
 		t.Error("mode 2 must not disable automatic_https")

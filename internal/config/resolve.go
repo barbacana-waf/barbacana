@@ -58,10 +58,7 @@ func Resolve(c *Config) ([]Resolved, error) {
 
 func resolveRoute(r Route, g *Global) (Resolved, error) {
 	var res Resolved
-	res.ID = r.ID
-	if res.ID == "" && r.Match != nil && len(r.Match.Paths) > 0 {
-		res.ID = sanitizeID(r.Match.Paths[0])
-	}
+	res.ID = EffectiveID(r)
 	res.Match = r.Match
 	res.Upstream = r.Upstream
 	res.Rewrite = r.Rewrite
@@ -358,6 +355,24 @@ func resolveProtocol(p ProtocolCfg) (ResolvedProtocol, error) {
 	rp.HTTP2MaxContinuationFrames = *p.HTTP2MaxContinuationFrames
 	rp.HTTP2MaxDecodedHeaderBytes = *p.HTTP2MaxDecodedHeaderBytes
 	return rp, nil
+}
+
+// EffectiveID is the ID a route runs under: the explicit id if set, else one
+// generated from its first path, else from its first host, else "default".
+// Validation, resolution and compilation all use it, so they cannot disagree.
+func EffectiveID(r Route) string {
+	if r.ID != "" {
+		return r.ID
+	}
+	if r.Match != nil {
+		if len(r.Match.Paths) > 0 {
+			return sanitizeID(r.Match.Paths[0])
+		}
+		if len(r.Match.Hosts) > 0 {
+			return strings.ToLower(r.Match.Hosts[0])
+		}
+	}
+	return "default"
 }
 
 func sanitizeID(path string) string {

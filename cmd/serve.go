@@ -49,7 +49,9 @@ func runServe(configPath string) error {
 		return fmt.Errorf("resolve config: %w", err)
 	}
 	warnDetectOnly(resolved, logger)
-	pipeline.RegisterConfigs(resolved)
+	if err := pipeline.RegisterConfigs(resolved); err != nil {
+		return err
+	}
 
 	// Audit log format is process-wide; validation guarantees the
 	// value is "ocsf" or "ecs" by the time we get here.
@@ -239,9 +241,11 @@ func (rl *reloader) reload() error {
 		return fail(err)
 	}
 
-	pipeline.RegisterConfigs(resolved)
+	if err := pipeline.RegisterConfigs(resolved); err != nil {
+		return fail(err)
+	}
 	if err := caddy.Load(caddyJSON, true); err != nil {
-		pipeline.RegisterConfigs(rl.resolved)
+		_ = pipeline.RegisterConfigs(rl.resolved)
 		return fail(err)
 	}
 

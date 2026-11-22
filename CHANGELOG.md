@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The base64 decoding stage now scans only what Coraza inspects (within `max_inspect_size`, multipart file contents excluded), and with `base64-decoding-flood` disabled stops at 1000 decoded values per request, with a warning in the log, instead of having no limit.
 - `global.protocol.slow_request_min_rate_bps` (default 1024, `0` disables) is now applied: it is compiled to the Caddy server's `read_min_rate`, so a request body that averages below that rate is cut off, in addition to Caddy's 1-minute stall timeout. Before, a client could send headers and then drip the body.
 
+### Fixed
+
+- Every route now has a unique effective ID: an explicit `id`, else one generated from its first path, else its first host, else `default`. Two routes that end up with the same ID (for example `/admin/*` and `/admin*`, or two host-only routes) used to silently share one policy; they now fail to load, with a message asking for an explicit `id` on both. Configurations that relied on this no longer load.
+- Route precedence is now documented and enforced as first match in file order. A route that an earlier route shadows (for example `/*` listed before `/admin/*`) now fails to load, naming both routes; before, the earlier route silently took the traffic. A request that matches no route now gets a 404 with a JSON body instead of an empty 200.
+- In the auto-TLS modes (1 and 2) the proxy server now listens on `:443` only. It also listened on `:80`, where Caddy placed its HTTP-to-HTTPS redirects after the last host-matched route, so a plaintext request that matched a route was proxied over HTTP instead of being redirected. Caddy now serves the redirects and ACME challenges from its own `:80` server.
+
 ## [0.10.2] - 2026-11-15
 
 

@@ -43,7 +43,9 @@ func startServer(t *testing.T, path string, logger *slog.Logger) *reloader {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipeline.RegisterConfigs(resolved)
+	if err := pipeline.RegisterConfigs(resolved); err != nil {
+		t.Fatal(err)
+	}
 	caddyJSON, err := config.Compile(cfg, resolved)
 	if err != nil {
 		t.Fatal(err)
@@ -131,5 +133,76 @@ func TestReloadAppliesProtectionChanges(t *testing.T) {
 	}
 	if got := post(t, port); got != http.StatusOK {
 		t.Fatalf("after recovery reload: POST = %d, want 200", got)
+	}
+}
+
+func TestReloadRejectsRouteIDCollision(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	port := freePort(t)
+	dir := t.TempDir()
+	path := dir + "/waf.yaml"
+	write := func(routes string) {
+		body := fmt.Sprintf("version: v1beta1\nport: %d\ndata_dir: %s\nroutes:\n%s", port, dir+"/data", routes)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := func(id, p string) string {
+		return fmt.Sprintf("  - id: %s\n    upstream: %s\n    match:\n      paths: [%q]\n", id, upstream.URL, p)
+	}
+	write(route("one", "/one/*"))
+	rl := startServer(t, path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	applied := &rl.resolved[0]
+
+	// The second route has no id and generates "one" from its path.
+	write(route("one", "/one/*") + "  - upstream: " + upstream.URL + "\n    match:\n      paths: [\"/one\"]\n")
+	err := rl.reload()
+	if err == nil || !strings.Contains(err.Error(), "explicit id") {
+		t.Fatalf("reload with colliding route ids: err = %v, want an explicit-id error", err)
+	}
+	if &rl.resolved[0] != applied || pipeline.GetConfig("one") != applied {
+		t.Error("previous routes are no longer active after the rejected reload")
+	}
+	resp, err := noKeepAlive.Get(fmt.Sprintf("http://127.0.0.1:%d/one/x", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /one/x = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestUnmatchedRequestGets404(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	port := freePort(t)
+	dir := t.TempDir()
+	path := dir + "/waf.yaml"
+	body := fmt.Sprintf("version: v1beta1\nport: %d\ndata_dir: %s\nroutes:\n  - id: app\n    upstream: %s\n    match:\n      paths: [\"/app/*\"]\n",
+		port, dir+"/data", upstream.URL)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startServer(t, path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	for p, want := range map[string]int{"/app/x": 200, "/other": 404} {
+		resp, err := noKeepAlive.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s = %d, want %d", p, resp.StatusCode, want)
+		}
 	}
 }

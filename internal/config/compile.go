@@ -78,13 +78,28 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		routes = append(routes, cr)
 	}
 
+	// Terminal route: a request that matched no route gets 404. It has no
+	// matcher, so Caddy's automatic HTTP->HTTPS redirect routes, which it
+	// inserts after the last route with a host matcher, still come before it.
+	routes = append(routes, map[string]any{
+		"handle": []map[string]any{{
+			"handler":     "static_response",
+			"status_code": 404,
+			"headers":     map[string][]string{"Content-Type": {"application/json"}},
+			"body":        `{"error":"not found"}`,
+		}},
+	})
+
 	var listen []string
 	if mode3 {
 		listen = []string{":" + strconv.Itoa(c.Port)}
 	} else {
-		// Modes 1 and 2 both use automatic HTTPS on the standard ports;
-		// Caddy handles the :80 → :443 redirect itself.
-		listen = []string{":443", ":80"}
+		// Modes 1 and 2 use automatic HTTPS. Listen on :443 only: Caddy then
+		// builds its own server on :80 for the redirects and ACME challenges.
+		// Listening on :80 here too would put plaintext requests through the
+		// routes, because Caddy inserts its redirects after the last route
+		// that has a host matcher.
+		listen = []string{":443"}
 	}
 
 	server := map[string]any{

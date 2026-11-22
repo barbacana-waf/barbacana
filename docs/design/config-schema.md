@@ -369,7 +369,7 @@ type RewriteCfg struct {
 
 | Path | Type | Default | Validation |
 |---|---|---|---|
-| `routes[].id` | string | generated from first path | `^[a-z0-9][a-z0-9-]*$`, unique per config |
+| `routes[].id` | string | generated: first path, else first host, else `default` | explicit ids match `^[a-z0-9][a-z0-9-]*$`; the effective id (explicit or generated) must be unique per config, otherwise loading fails and asks for an explicit `id` |
 | `routes[].match` | object | match all | if present, at least one of `hosts` or `paths` must be set |
 | `routes[].match.hosts` | []string | `[]` (any) | each a valid hostname or wildcard (`*.example.com`) |
 | `routes[].match.paths` | []string | `[]` (any) | each starts with `/` |
@@ -488,21 +488,28 @@ This is both a security control (rejecting unexpected content types) and a perfo
 
 ## Route matching precedence
 
-When a request arrives:
+Routes are tried in the order they appear in the config. The first route that matches handles the request, and the routes below it are not looked at. Barbacana does not reorder routes.
 
-1. If a route has no `match` block, it matches everything.
-2. Filter routes whose `match.hosts` matches the request `Host` header. Empty `hosts` matches any host.
-3. Among survivors, select the route whose `match.paths` has the most specific match.
-4. Specificity: literal path > longer prefix > shorter prefix. `/v1/users/profile` beats `/v1/users/*` beats `/v1/*` beats `/*`.
-5. Ties are resolved by source order (earlier wins). The compiler warns when ties exist.
-6. If no route matches, the request is rejected with `404 Not Found`. There is no default route — explicit routing is part of principle 3 (path-first).
+1. **What matches.** A route handles a request when both the host and the path fit:
+   - `match.hosts` lists the hosts the route serves. Leave it out to serve every host.
+   - `match.paths` lists the paths the route serves. Leave it out to serve every path.
+   - A route with no `match` at all serves every request.
+2. **Specific routes go first.** Put `/admin/*` above `/*`, and `api.example.com` above `*.example.com`. The general route still serves everything the specific one does not.
+3. **Unreachable routes are an error.** If a route above already catches every request a route below could get, the lower route would never run, and Barbacana refuses to load the config. Example: `/*` above `/admin/*`, because every `/admin/...` request is taken by `/*`. The error names both routes and says which one to move up.
+   - Exactly when: the upper route covers every host of the lower one (it has no `hosts`, the same host, or a `*.` wildcard over it) and every path (it has no `paths`, the same path, or a pattern ending in `*` that is a prefix of it). Partial overlap is not an error.
+4. **No route, 404.** A request that matches no route gets `404 Not Found` with a small JSON body. There is no hidden default route (principle 3, path-first); to catch everything else, add a route without `match` at the end.
 
 Host matching:
 - Exact: `api.example.com`
 - Suffix wildcard: `*.example.com` matches `foo.example.com` but not `example.com`
 - Case-insensitive
 
-Path matching uses glob syntax: `*` matches a single segment, `**` matches any number of segments. Trailing slashes are normalized.
+Path matching:
+- Exact: `/health` matches only `/health` (not `/health/`)
+- Prefix: a trailing `*` matches anything after it, across segments: `/admin/*` matches `/admin/users` and `/admin/users/42`
+- Suffix: a leading `*` matches the end of the path: `*.php`
+- A `*` elsewhere matches within one segment: `/users/*/profile`
+- Case-insensitive
 
 ## Tracing
 
@@ -559,7 +566,7 @@ Format choice is process-wide. Rotating between OCSF and ECS requires a config r
 
 The main config file contains `global` and optionally `routes`. Every file in `routes.d/` contributes a `routes:` list. Semantics:
 
-- Files load in lexicographic order. Ordering matters only for tie-breaking, but teams should not rely on it.
+- Files load in lexicographic order, and routes keep that order after the main file's routes. Order decides which route wins (first match), so the shadowing check in "Route matching precedence" applies across files.
 - Each file is parsed independently. A parse error in one file fails the entire reload.
 - Route IDs must be unique across the main file plus all `routes.d/` files.
 - `routes.d/` files may **not** redefine `global`. Any `global:` key in those files is a validation error.
