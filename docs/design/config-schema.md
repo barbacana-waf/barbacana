@@ -76,6 +76,8 @@ is internal.
 
 ### Opt-in observability ports
 
+**Restart-only settings.** `metrics_port`, `health_port`, the whole `tracing` block and `audit_log.format` are read only at startup. A SIGHUP reload that changes any of them fails as a whole, applies nothing, and names the fields that need a restart.
+
 `metrics_port` and `health_port` default to `0`, which means the corresponding listener is **never started**: no port is opened, no endpoint is served. Audit logs go to stdout regardless and are always on.
 
 This opt-in is deliberate (principle 10). An open port is attack surface — `/metrics` exposes route IDs, protection names, and anomaly scores; `/healthz` advertises that a WAF is running. A hobbyist who forwards `:443` on their home router should not unknowingly expose two additional operational-data ports. Production deployments (Helm chart, docker-compose examples) set both ports explicitly.
@@ -181,7 +183,7 @@ global:
   # Paranoia level and anomaly threshold are not user-configurable —
   # see docs/design/architecture.md and docs/design/security-evaluation.md.
   inspection:
-    evaluation_timeout: 50ms         # context deadline for rule evaluation
+    evaluation_timeout: 50ms         # measured budget for rule evaluation
     max_inspect_size: 128KB          # bytes of non-file body evaluated by rules
     max_response_inspect_size: 32KB  # bytes of each response body evaluated by rules
     max_memory_buffer: 128KB         # spool to disk above this
@@ -202,9 +204,9 @@ global:
   protocol:
     slow_request_header_timeout: 10s
     slow_request_min_rate_bps: 1024       # bytes/s, average from the start of the body read; 0 = off
-    http2_max_concurrent_streams: 100
-    http2_max_continuation_frames: 32     # not applied yet
-    http2_max_decoded_header_bytes: 65536
+    http2_max_concurrent_streams: 100     # deprecated, ignored
+    http2_max_continuation_frames: 32     # deprecated, ignored
+    http2_max_decoded_header_bytes: 65536 # deprecated, ignored
 
   # ── What the response carries ─────────────────────────────
   response_headers:
@@ -246,7 +248,7 @@ type Global struct {
 | `global.accept.max_header_size` | byte size | `16KB` | `>= 4KB`, `<= 1MB` |
 | `global.accept.max_header_count` | int | `100` | `>= 10`, `<= 1000` |
 | `global.accept.require_host_header` | bool | `true` | — |
-| `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms` |
+| `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms`. A measured budget, not a hard stop: Coraza cannot be interrupted, so the real bound on evaluation work is input size (`max_inspect_size`). An evaluation that is past the budget after the request-header phase is blocked (`resource-limits-evaluation-timeout`). An overrun found after the request body phase, or in the response phase, only increments `waf_evaluation_timeout_total`: the verdict is already known and is not changed |
 | `global.inspection.max_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB` |
 | `global.inspection.max_response_inspect_size` | byte size | `32KB` | `> 0`, `<= 10MB`. How much of each response body the response-phase rules (data leakage, web shells) evaluate, on routes where one of them is enabled. Separate from `max_inspect_size` because it is paid on every response served: rule evaluation costs roughly 0.4ms of CPU per KB, so the default adds about 12ms to a response of 32KB or more (measured on a 1MB HTML page: 0.9ms → 12ms with one connection), and 128KB would add about 45ms. Bytes past the window are released uninspected (`waf_response_inspection_skipped_total{reason="overflow"}`): a leak further into the body is not caught. Raise it on routes whose error pages or data dumps are larger; disable the response leaves on routes that never need them |
 | `global.inspection.max_memory_buffer` | byte size | `128KB` | `> 0`, `<= 10MB` |
@@ -261,9 +263,9 @@ type Global struct {
 | `global.multipart.double_extension` | bool | `true` | — |
 | `global.protocol.slow_request_header_timeout` | duration | `10s` | `>= 1s` |
 | `global.protocol.slow_request_min_rate_bps` | int | `1024` | `>= 0`; `0` disables the rate check. Compiled to the Caddy server's `read_min_rate`: a request body whose average rate since the start of the read falls below this is cut off. Independently, Caddy's default `read_idle_timeout` (1 minute, not configurable here) cuts a body that stalls that long. Both apply to HTTP/1 and to HTTP/2 streams, through a deadline on the request body that is reset on every read, so a slow upload that keeps making progress is not cut by a total-time limit. A request without a body, such as a WebSocket upgrade, is not affected, and neither is a connection after it has been upgraded |
-| `global.protocol.http2_max_concurrent_streams` | int | `100` | `>= 1` |
-| `global.protocol.http2_max_continuation_frames` | int | `32` | `>= 1`. **Not applied yet**: accepted and validated, but the Go HTTP/2 server's own CONTINUATION limit applies |
-| `global.protocol.http2_max_decoded_header_bytes` | int | `65536` | `>= 4096` |
+| `global.protocol.http2_max_concurrent_streams` | int | `100` | `>= 1`. **Deprecated, ignored**: Caddy has no setting for it. Startup warns when set |
+| `global.protocol.http2_max_continuation_frames` | int | `32` | `>= 1`. **Deprecated, ignored**: the Go HTTP/2 server's own CONTINUATION limit applies. Startup warns when set |
+| `global.protocol.http2_max_decoded_header_bytes` | int | `65536` | `>= 4096`. **Deprecated, ignored**: Caddy only exposes `max_header_bytes`, which also covers HTTP/1. Startup warns when set |
 | `global.response_headers.inject` | map[string]string | `{}` | keys must be `response-headers-add-*` leaf IDs from the catalog |
 | `global.response_headers.strip_extra` | []string | `[]` | valid HTTP header names |
 | `global.openapi.shadow_api_logging` | bool | `true` | — |
@@ -380,7 +382,7 @@ type RewriteCfg struct {
 | `routes[].match.hosts` | []string | `[]` (any) | each a valid hostname or wildcard (`*.example.com`) |
 | `routes[].match.paths` | []string | `[]` (any) | each starts with `/` |
 | `routes[].upstream` | URL string | — (required) | valid `http://` or `https://` URL |
-| `routes[].upstream_timeout` | duration | `30s` | `>= 1s`, `<= 600s` |
+| `routes[].upstream_timeout` | duration | `30s` | `>= 1s`, `<= 600s`. Bounds connecting to the upstream and waiting for its response headers (the transport's `dial_timeout` and `response_header_timeout`). It does not bound the response body |
 | `routes[].rewrite.strip_prefix` | string | none | must start with `/` |
 | `routes[].rewrite.add_prefix` | string | none | must start with `/` |
 | `routes[].rewrite.path` | string | none | must start with `/`; if set, `strip_prefix` and `add_prefix` are ignored |
@@ -566,7 +568,7 @@ audit_log:
 |---|---|---|
 | `audit_log.format` | `ocsf` | `ocsf`, `ecs` |
 
-Format choice is process-wide. Rotating between OCSF and ECS requires a config reload; one running process never mixes the two formats.
+Format choice is process-wide. Changing the format requires a restart (a reload that changes it fails); one running process never mixes the two formats.
 
 **Breaking change in this release**: the previous flat audit log shape (`matched_protections`, `matched_rules`, `cwe`) has been removed from the document root. Operators upgrading must set `audit_log.format` and translate dashboards/detection rules to either OCSF or ECS field names. The original field names are preserved verbatim under the vendor `barbacana.*` namespace on both formats (`barbacana.matched_protections`, `barbacana.matched_rules`, `barbacana.cwe`) for jq/grep workflows; there is no `legacy` format value. See `docs/design/architecture.md` audit-log section for full field examples.
 

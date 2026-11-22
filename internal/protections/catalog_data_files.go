@@ -104,7 +104,7 @@ func groupFileUpload() Group {
 						WhatItDoes: "Per-request total upload-size cap — sum of all file parts in a single multipart request. Independent of per-file cap; a route may allow large individual files but cap total request size, or vice versa.",
 						WhyDisable: "Disable for routes that legitimately accept large multi-file requests in aggregate (e.g., archive uploads)."},
 					{ID: "file-upload-limits-allowed-types", Default: On, CWE: []int{434}, RuleIDs: []string{"native"},
-						WhatItDoes: "MIME-type allow-list per route — rejects file parts whose declared CT isn't in the route's accept.upload_types.",
+						WhatItDoes: "Allow-list of declared file types per route — rejects a file part whose declared Content-Type (or, when it declares none, the type implied by its filename extension) isn't in the route's allowed types, including a part whose type can't be determined. It checks what the client claims; it does not inspect file contents.",
 						WhyDisable: "Disable to allow any MIME type. Rare; usually a security mistake."},
 					{ID: "file-upload-limits-double-extension", Default: On, CWE: []int{434}, RuleIDs: []string{"native"},
 						WhatItDoes: "Detects file.php.jpg-style double-extension uploads — classic shell-upload trick on mod_rewrite-misconfigured Apache.",

@@ -51,7 +51,7 @@ All enabled by default. See `barbacana --catalog` for the full list.
 - Max inspection size for non-file body content (default: 128KB) — CRS only evaluates this many bytes, preventing CPU exhaustion on large payloads
 - Max memory buffer for body spooling (default: 128KB) — bodies above this spool to temp disk, preventing OOM
 - Decompression ratio limit (default: 100:1) — rejects compressed payloads that expand beyond the ratio, preventing decompression bombs (CWE-409)
-- WAF evaluation timeout (default: 50ms) — context deadline on CRS rule evaluation, kills runaway regex or ReDoS payloads
+- WAF evaluation timeout (default: 50ms) — measured budget for CRS rule evaluation (blocks if exceeded after the request-header phase, otherwise only counted; Coraza cannot be interrupted)
 
 ### Observability
 - Prometheus `/metrics` (single endpoint, Caddy + WAF metrics merged)

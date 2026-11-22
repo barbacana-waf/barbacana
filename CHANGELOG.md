@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A request whose decoded path contains a `..` segment (literal, percent-encoded or with backslashes) is now blocked under `local-file-access-dot-dot-paths`; before, the path was only cleaned for inspection and the traversal reached the upstream. `/a/..b/c`, `/a/.../b` and `/file..txt` are not blocked.
 
+- A route with a `cors` block now owns its CORS policy: every `Access-Control-*` header from the upstream is removed before the route's policy is applied (a disallowed origin or a route without credentials no longer inherits the upstream's permissive headers), and `Origin` is added to `Vary` without discarding the upstream's values.
+
+- With `multipart.allowed_types` set, a file part whose Content-Type is missing and cannot be inferred from its filename extension is now rejected under `file-upload-limits-allowed-types` instead of skipping the allowlist.
+
+- JSON key counting now tracks object and array nesting, so only object keys count (before, every string below the top level was counted and the total halved: an object of 1,800 numeric members passed a 1,000-key limit and an array of 2,500 strings was rejected). Analysis stops as soon as the depth or key limit is exceeded, so a document that breaks syntactically after exceeding a limit is rejected for that limit.
+
+- The decompression-ratio check now reads `Content-Encoding: deflate` as zlib (what HTTP specifies), falling back to raw deflate; before, a standard zlib body failed to parse and skipped the check. The catalog now states that compressed request bodies are blocked by default and are not inspected in decompressed form when a route allows them.
+
 ### Added
 
 - New `inspection.max_response_inspect_size` (default `32KB`, global or per route): how much of each response body the response-phase rules evaluate. It used to be `max_inspect_size` (128KB), which made every HTML or JSON response of 128KB or more cost about 45ms of CPU once such responses stopped being released unexamined. The smaller default brings that to about 12ms; a leak past the first 32KB of a response is not caught unless the window is raised.
@@ -40,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A route with every response-phase leaf disabled no longer buffers or evaluates responses, and on other routes only inspectable content types (not `text/event-stream`, downloads or images) are buffered. Event streams and other low-volume streams now reach the client as the upstream sends them; before, nothing arrived until 128 KB had accumulated or the upstream closed.
 - A response larger than the response window (`inspection.max_response_inspect_size`, see Added) is no longer released unexamined: its status, headers and first `max_response_inspect_size` bytes are evaluated before release and a blocking decision replaces it. On routes that inspect responses, the upstream is asked for gzip only (when the client accepts it) and a gzip response is decompressed for evaluation, so a client's `Accept-Encoding` no longer switches body inspection off; a response in any other encoding is evaluated on status and headers. New metric `waf_response_inspection_skipped_total{route,reason}` counts `overflow`, `encoded` and `not_inspectable` responses.
 - An OpenAPI violation in `detect_only` or with `strict: false` is now counted as `fail` in `waf_openapi_validation_total` and audited as `detected`; before, it was counted as `pass` and never audited. A request is now counted in `waf_requests_total` once, after the response phase: a response-phase block no longer adds a second `blocked` count, and a detection found only in the response in `detect_only` is now audited.
+- The auto-TLS modes no longer set the server's protocol list, so HTTP/3 is served again and cleartext HTTP/2 is off there; plain-HTTP mode keeps `h1`, `h2` and `h2c`. `http2_max_concurrent_streams`, `http2_max_continuation_frames` and `http2_max_decoded_header_bytes` never took effect and Caddy cannot enforce them: they are deprecated, still accepted, and warn at startup when set.
+- `routes[].upstream_timeout` is now applied: it bounds connecting to the upstream and waiting for its response headers (not the body); before, a silent upstream was waited on indefinitely. `evaluation_timeout` is now also checked after the request body phase and in the response phase, where an overrun is counted in `waf_evaluation_timeout_total` without blocking.
+- A reload (SIGHUP) that changes `metrics_port`, `health_port`, the `tracing` block or `audit_log.format`, which are read only at startup, now fails as a whole, changes nothing and names the fields that need a restart, instead of logging "config reloaded".
 
 ## [0.10.2] - 2026-11-15
 

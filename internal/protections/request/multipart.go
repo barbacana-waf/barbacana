@@ -114,7 +114,9 @@ func (mv *MultipartValidator) Validate(ctx context.Context, r *http.Request) pro
 				// Guess from extension.
 				partCT = mime.TypeByExtension(filepath.Ext(filename))
 			}
-			if partCT != "" && !isTypeAllowed(partCT, mv.cfg.Multipart.AllowedTypes) {
+			// The allowlist is a closed set: a type that is missing and cannot
+			// be inferred from the extension is not on it.
+			if !isTypeAllowed(partCT, mv.cfg.Multipart.AllowedTypes) {
 				_ = part.Close()
 				return protections.Decision{
 					Block: true, Protection: MultipartAllowedTypes,

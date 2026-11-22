@@ -2,11 +2,13 @@
 package request
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -150,9 +152,16 @@ func (v *Validator) ValidateJSONBody(ctx context.Context, body []byte) protectio
 	disabled := v.cfg.Disable
 
 	if !protections.IsDisabled(JSONDepthLimit, disabled) || !protections.IsDisabled(JSONKeyLimit, disabled) {
-		depth, keys, err := analyzeJSON(body)
+		depthLimit, keyLimit := v.cfg.Inspection.JSONDepth, v.cfg.Inspection.JSONKeys
+		if protections.IsDisabled(JSONDepthLimit, disabled) {
+			depthLimit = math.MaxInt
+		}
+		if protections.IsDisabled(JSONKeyLimit, disabled) {
+			keyLimit = math.MaxInt
+		}
+		depth, keys, err := analyzeJSON(body, depthLimit, keyLimit)
 		if err != nil {
-			return protections.Allow() // Not valid JSON — let CRS handle it.
+			return protections.Allow() // Invalid before any limit was reached: left to the malformed-body rule.
 		}
 		if !protections.IsDisabled(JSONDepthLimit, disabled) && depth > v.cfg.Inspection.JSONDepth {
 			return protections.Decision{
@@ -241,33 +250,56 @@ func hasBody(r *http.Request) bool {
 	return r.ContentLength != 0
 }
 
-func analyzeJSON(data []byte) (maxDepth, keyCount int, err error) {
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	depth := 0
+// analyzeJSON walks the document token by token, tracking the nesting of
+// objects and arrays so that a string counts as a key only in key position.
+// It returns as soon as depth exceeds depthLimit or keys exceed keyLimit
+// (the returned values then exceed the limit); a document that breaks before
+// either limit is reached returns the decoder's error.
+func analyzeJSON(data []byte, depthLimit, keyLimit int) (maxDepth, keyCount int, err error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var stack []byte // '{' or '[' for each open container
+	expectKey := false
+	// valueDone records that a value just ended inside the current container.
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1] == '{' {
+			expectKey = true
+		}
+	}
 	for {
 		t, err := dec.Token()
 		if err == io.EOF {
-			break
+			return maxDepth, keyCount, nil
 		}
 		if err != nil {
 			return 0, 0, err
 		}
-		switch t {
-		case json.Delim('{'), json.Delim('['):
-			depth++
-			if depth > maxDepth {
-				maxDepth = depth
+		if d, ok := t.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				stack = append(stack, byte(d))
+				expectKey = d == '{'
+				if len(stack) > maxDepth {
+					maxDepth = len(stack)
+					if maxDepth > depthLimit {
+						return maxDepth, keyCount, nil
+					}
+				}
+			default:
+				stack = stack[:len(stack)-1]
+				valueDone()
 			}
-		case json.Delim('}'), json.Delim(']'):
-			depth--
-		default:
-			// Count keys: strings that appear at the start of an object.
-			if _, ok := t.(string); ok && depth > 0 {
-				keyCount++
-			}
+			continue
 		}
+		if n := len(stack); n > 0 && stack[n-1] == '{' && expectKey {
+			keyCount++
+			expectKey = false
+			if keyCount > keyLimit {
+				return maxDepth, keyCount, nil
+			}
+			continue
+		}
+		valueDone()
 	}
-	return maxDepth, keyCount / 2, nil // Keys appear as token + value pairs
 }
 
 // xmlEntityDecl and xmlEntityRef find what an entity-expansion attack is made

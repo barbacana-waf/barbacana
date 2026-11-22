@@ -11,7 +11,7 @@ The pipeline is a strict sequence. Every request flows through every stage in or
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  1. TLS termination                             (Caddy)         │
-│  2. HTTP/2/3 frame limits                       (Caddy + cfg)   │
+│  2. HTTP/2/3 protocol defaults                  (Caddy)         │
 │  3. Slow request / read timeouts                (Caddy + cfg)   │
 │  4. Request size + URL + header limits          (request pkg)   │
 │  5. Input normalization                         (protocol pkg)  │
@@ -45,7 +45,7 @@ Ordering rationale:
 - Body parsing limits run before file upload validation, OpenAPI, and CRS so those downstream stages never receive an oversized or pathological document.
 - File upload validation runs after body parsing and before OpenAPI/CRS because multipart parsing must be bounded first.
 - OpenAPI runs before CRS because contract violations are cheaper to evaluate and provide a stronger signal.
-- CRS request evaluation runs immediately before the proxy, wrapped in a context deadline (`evaluation_timeout`). The proxy handler must never run before Coraza in the middleware chain. Barbacana runs CRS at sensitivity 1 with anomaly threshold 5 plus a curated set of higher-level rules. These values are not user-configurable — see `docs/design/security-evaluation.md` for the curated-rules mechanism.
+- CRS request evaluation runs immediately before the proxy, measured against a deadline (`evaluation_timeout`): blocked if the deadline has passed after the request-header phase, only counted in `waf_evaluation_timeout_total` if it passes later (Coraza cannot be interrupted; `max_inspect_size` is the real bound). The proxy handler must never run before Coraza in the middleware chain. Barbacana runs CRS at sensitivity 1 with anomaly threshold 5 plus a curated set of higher-level rules. These values are not user-configurable — see `docs/design/security-evaluation.md` for the curated-rules mechanism.
 - Header stripping runs before injection so injected values are not stripped by overlapping rules.
 
 ### Content-type gating
@@ -109,7 +109,7 @@ The template is compiled once at config resolution time (`text/template`) and st
 | `internal/config` | Parse and validate YAML. Produce a typed `Config` struct. Compile `Config` to Caddy JSON. | `gopkg.in/yaml.v3`, Caddy types |
 | `internal/pipeline` | Orchestration helpers shared across protections (request context, decision objects, mode logic, error response generation, audit emission). Integration tests live here. | `internal/audit`, `internal/metrics` |
 | `internal/protections` | The `Protection` interface, the canonical catalog (`Catalog []Group`), and the rendering helpers consumed by `barbacana --catalog`. | none |
-| `internal/protections/crs` | Coraza/CRS integration: rule loading, anomaly scoring, sub-protection mapping, evaluation timeout enforcement. | `coraza`, embedded `rules/` |
+| `internal/protections/crs` | Coraza/CRS integration: rule loading, anomaly scoring, sub-protection mapping, evaluation timeout accounting. | `coraza`, embedded `rules/` |
 | `internal/protections/protocol` | Native protocol hardening + normalization protections. | `internal/protections` |
 | `internal/protections/headers` | Security header injection and stripping. | `internal/protections` |
 | `internal/protections/openapi` | OpenAPI 3.x contract enforcement. | `kin-openapi` (or chosen lib) |
@@ -186,7 +186,7 @@ Notes:
 - The reverse-proxy transport is configured with `compression: false` (`DisableCompression=true`), so Go's `http.Transport` does not add `Accept-Encoding: gzip` to upstream requests — client↔upstream content negotiation is passed through unchanged (see `internal/config/compile.go`). This is a deliberate proxy-transparency choice, not an oversight: on routes that do not inspect responses `Accept-Encoding` reaches the upstream unchanged. On a route with an enabled response-phase leaf, `runResponsePhase` narrows the upstream request's `Accept-Encoding` to `gzip` when the client offered gzip and removes it otherwise (`restrictAcceptEncoding`), and a `Content-Encoding: gzip` response is decompressed up to `max_response_inspect_size` bytes for evaluation while the client still receives the compressed bytes (`gunzipWindow`). Without this the requester chooses whether the response body is inspected: any browser's default `Accept-Encoding` made the upstream compress and the body was skipped. An upstream that answers with another encoding anyway gets header-phase evaluation only (the `encoded` case above).
 - `responseModifier.WriteHeader` writes 1xx informational statuses (notably `101 Switching Protocols`) straight through instead of buffering them for response-phase inspection. A protocol-upgrade handler (WebSocket, h2c) hijacks the raw connection immediately after issuing the 101 and never returns through the normal flush path, so buffering it would drop the status line and headers entirely. This means upgrade handshakes bypass response-phase inspection by construction — inspecting the handshake itself is a request-phase concern (headers, path), and the tunneled bytes after the upgrade are opaque to Coraza either way (see `docs/design/features.md`'s Tier 4 WebSocket/gRPC/GraphQL protocol-aware inspection entry for the unbuilt frame-level work). Upstream-fingerprinting header stripping (`Server`, `X-Powered-By`, etc.) still runs on 1xx responses before they're written, since an upgrade handshake can leak the same fingerprints as a final response; security header injection and CORS are skipped on 1xx as meaningless for an informational status.
 - Content-type gating (`RunJSONParser`, `RunXMLParser`, `RunMultipartParser`, `RunFormParser`) is evaluated at config resolution time and consulted inside the `barbacana` handler on each request — parsers are not conditionally added to the Caddy handler chain.
-- Slow-request and HTTP/2 hardening are configured on the Caddy server itself (`read_header_timeout`, `read_min_rate`, HTTP/2 frame limits) via the compiled JSON, not as handlers.
+- Slow-request and HTTP/2 hardening are configured on the Caddy server itself (`read_header_timeout`, `read_min_rate`) via the compiled JSON, not as handlers.
 
 ## Request body handling
 
@@ -204,7 +204,7 @@ The public description is the "Request body" section of the docs site's request-
 
 **Parsing.** Rules 213001/213002 (`barbacana_bodyparser.go`) select Coraza's XML and JSON body processors from `Content-Type`; CRS 901360/901370 cover the AWS and `+json` types; multipart is selected by Coraza; everything else is parsed as URL-encoded. Rule 213003 (`http-compliance-malformed-body`) blocks a JSON, XML or multipart body that fails its parser, unless `INBOUND_DATA_ERROR` says it was cut at the window; the native multipart validator blocks under the same leaf on any part it cannot parse and on `multipart/form-data` without a boundary. Native checks on the same bytes: JSON depth/keys and XML depth/entities/external entities (`internal/protections/request`), multipart limits, and the base64 stage, which scans JSON bodies by their decoded strings. The base64 stage reads the same bytes Coraza does (`Engine.InspectionBody`: at most `max_inspect_size`, and for multipart the projection without file contents), truncates a run before decoding so no decoded value exceeds 8 KiB, and stops at 50 decoded values per request whether or not `base64-decoding-flood` is enabled; that leaf decides only whether exceeding 50 blocks.
 
-**Compressed bodies.** `Content-Encoding` is in CRS's `restricted_headers_basic`, so 920450 blocks any compressed request body by default. The decompression-ratio check runs before CRS. With `http-compliance-restricted-headers` disabled, CRS inspects the compressed bytes.
+**Compressed bodies.** `Content-Encoding` is in CRS's `restricted_headers_basic`, so 920450 blocks any compressed request body by default. The decompression-ratio check runs before CRS and covers `gzip` and `deflate` (the zlib format, with a fallback to raw deflate). With `http-compliance-restricted-headers` disabled, or on a route that allows `Content-Encoding`, CRS inspects only the compressed bytes: the decompressed content is never inspected, so a compressed request body gets no body inspection.
 
 **Known gaps.**
 
@@ -401,20 +401,22 @@ Trace context propagation to upstream:
 - Caddy's `reverse_proxy` forwards `r.Header` as-is, so the upstream sees a continued trace context with the WAF span as parent. No transport wrapping is needed for header propagation.
 
 Lifecycle:
-- `cmd/serve.go` calls `observability.Setup` once at startup and `Provider.Shutdown` from a deferred function. Shutdown drains in a fresh context (the parent may already be cancelled by the signal that triggered shutdown), with a 5s timeout.
-- Repeated `Setup` calls drain the previous Provider synchronously to avoid leaking exporter goroutines on config reload.
+- `cmd/serve.go` calls `observability.Setup` once at startup and `Provider.Shutdown` from a deferred function. Tracing is restart-only: a reload that changes the `tracing` block fails (see Reload semantics), so the provider is never re-initialised while the process runs. Shutdown drains in a fresh context (the parent may already be cancelled by the signal that triggered shutdown), with a 5s timeout.
+- Repeated `Setup` calls drain the previous Provider synchronously, so a second call (for example in tests) does not leak exporter goroutines.
 
 Out of scope here: OTel metrics export via OTLP. The metrics path is Prometheus scrape on `/metrics`; doing both creates a double-counting risk.
 
 ## Reload semantics
 
-`SIGHUP` triggers a config re-read. The file is parsed, validated, and compiled to Caddy JSON. If any step fails, the running config is unchanged and the failure is logged + counted in `waf_config_reload_total{result="failure"}`. If all steps succeed, `caddy.Load` is called with the new JSON and Caddy performs a zero-downtime swap.
+`SIGHUP` triggers a config re-read. The file is parsed, validated, and compiled to Caddy JSON. If any step fails, the running config is unchanged and the failure is logged + counted in `waf_config_reload_total{result="error"}`. If all steps succeed, `caddy.Load` is called with the new JSON and Caddy performs a zero-downtime swap.
+
+`metrics_port`, `health_port`, the whole `tracing` block and `audit_log.format` are **restart-only**: those listeners, the tracing provider and the audit formatter are created once at startup. Before anything is touched, a reload compares them with the running values; if any differ, the whole reload fails, nothing changes, and the error names the fields that need a restart.
 
 The protection registry is **not** rebuilt on reload — only routes change. Adding a new protection requires a binary upgrade, not a config reload.
 
 ## What lives outside this pipeline
 
 - **TLS certificate storage**: managed by Caddy at `data_dir` (default `/data/barbacana`). Certificates for all hostnames are stored in a single directory alongside ACME account keys and OCSP staples. Container deployments must mount this path as a persistent volume; otherwise every restart re-issues certificates and quickly hits Let's Encrypt rate limits. In Mode 3 the directory is unused at runtime but still defaulted so switching to auto-TLS only requires a config change, not a volume change.
-- **HTTP/3**: Caddy native, configured via the same generated JSON.
+- **HTTP/3**: Caddy native. In the auto-TLS modes (1 and 2) the compiled server leaves Caddy's protocol list alone, so HTTP/1.1, HTTP/2 and HTTP/3 are served and cleartext HTTP/2 is off. In plain-HTTP mode (3) the list is set to HTTP/1.1, HTTP/2 and cleartext HTTP/2 (`h1`, `h2`, `h2c`), which turns HTTP/3 off. The `http2_*` limits in `global.protocol` are deprecated and not applied: Caddy has no server setting for them.
 - **Health endpoints**: served by a standalone `net/http` server on `health_port`, **only when `health_port > 0`**. Defaults to `0` (disabled) per principle 10. When disabled, no listener is opened and a startup info log records the fact.
 - **Metrics endpoint**: served by a standalone `net/http` server on `metrics_port`, **only when `metrics_port > 0`**. Defaults to `0` (disabled). Prometheus metric *registration* happens unconditionally at startup so every protection handler can safely increment its counters — only the `/metrics` HTTP listener is gated on the port. This keeps protection call sites free of nil-checks; counters simply accumulate in memory with no observer when the port is `0`.

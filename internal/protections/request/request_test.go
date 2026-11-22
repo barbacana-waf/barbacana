@@ -2,6 +2,7 @@ package request
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -280,5 +281,109 @@ func TestUnparseableContentTypeRejected(t *testing.T) {
 	r.ContentLength = 1
 	if d := v.ValidateRequest(context.Background(), r); !d.Block || d.Protection != RequireContentType {
 		t.Errorf("unparseable Content-Type with a body: got %+v, want %s block", d, RequireContentType)
+	}
+}
+
+func jsonKeyCfg(limit int) *Validator {
+	cfg := testCfg()
+	cfg.Inspection.JSONKeys = limit
+	cfg.Inspection.JSONDepth = 100
+	return NewValidator(cfg)
+}
+
+func TestJSONKeyCountIgnoresValueTypes(t *testing.T) {
+	const n = 1800
+	var num, str, nested strings.Builder
+	num.WriteString("{")
+	str.WriteString("{")
+	nested.WriteString("{")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			num.WriteString(",")
+			str.WriteString(",")
+			nested.WriteString(",")
+		}
+		fmt.Fprintf(&num, `"k%d":%d`, i, i)
+		fmt.Fprintf(&str, `"k%d":"v"`, i)
+		fmt.Fprintf(&nested, `"k%d":[1,"x",{}]`, i)
+	}
+	num.WriteString("}")
+	str.WriteString("}")
+	nested.WriteString("}")
+	v := jsonKeyCfg(1000)
+	for name, body := range map[string]string{"numeric": num.String(), "string": str.String(), "nested": nested.String()} {
+		d := v.ValidateJSONBody(context.Background(), []byte(body))
+		if !d.Block || d.Protection != JSONKeyLimit {
+			t.Errorf("%s members: expected key-limit block, got %+v", name, d)
+		}
+	}
+	// Exactly at the limit passes.
+	if d := jsonKeyCfg(n).ValidateJSONBody(context.Background(), []byte(num.String())); d.Block {
+		t.Errorf("at limit should pass, got %+v", d)
+	}
+}
+
+func TestJSONArrayOfStringsCountsNoKeys(t *testing.T) {
+	arr := "[" + strings.Repeat(`"s",`, 2499) + `"s"]`
+	if d := jsonKeyCfg(1000).ValidateJSONBody(context.Background(), []byte(arr)); d.Block {
+		t.Errorf("array of strings must not count as keys, got %+v", d)
+	}
+	objs := "[" + strings.Repeat(`{"a":1,"b":2},`, 600) + `{"a":1}]`
+	d := jsonKeyCfg(1000).ValidateJSONBody(context.Background(), []byte(objs))
+	if !d.Block || d.Protection != JSONKeyLimit {
+		t.Errorf("objects inside an array must count, got %+v", d)
+	}
+}
+
+func TestJSONDepthExceededThenBroken(t *testing.T) {
+	cfg := testCfg()
+	cfg.Inspection.JSONDepth = 5
+	v := NewValidator(cfg)
+	body := strings.Repeat(`{"a":`, 10) + `1 oops`
+	d := v.ValidateJSONBody(context.Background(), []byte(body))
+	if !d.Block || d.Protection != JSONDepthLimit {
+		t.Errorf("expected depth block, got %+v", d)
+	}
+}
+
+func TestJSONInvalidBeforeLimitAllowed(t *testing.T) {
+	d := jsonKeyCfg(1000).ValidateJSONBody(context.Background(), []byte(`{"a":1,,}`))
+	if d.Block {
+		t.Errorf("syntax error before any limit is left to malformed-body rule, got %+v", d)
+	}
+}
+
+func TestAnalyzeJSONStopsEarly(t *testing.T) {
+	// A key past the limit followed by a huge tail: analysis must not read the tail.
+	body := []byte(`{"a":1,"b":2,"c":3` + strings.Repeat(",", 50<<20))
+	start := time.Now()
+	_, keys, err := analyzeJSON(body, 100, 2)
+	if err != nil || keys != 3 {
+		t.Fatalf("keys=%d err=%v, want 3 nil", keys, err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Errorf("analysis did not stop promptly: %v", time.Since(start))
+	}
+}
+
+// A request of undeclared length (chunked, HTTP/2 without END_STREAM) may
+// have no body at all: it is not judged for a missing Content-Type until the
+// body has been read.
+func TestMissingContentTypeWithUndeclaredLength(t *testing.T) {
+	v := NewValidator(testCfg())
+	r := httptest.NewRequest("GET", "/", nil)
+	r.ContentLength = -1
+	if d := v.ValidateRequest(context.Background(), r); d.Block {
+		t.Errorf("bodiless request of undeclared length was blocked: %+v", d)
+	}
+	if d := v.ValidateUndeclaredBody(r, nil); d.Block {
+		t.Errorf("empty body of undeclared length was blocked: %+v", d)
+	}
+	if d := v.ValidateUndeclaredBody(r, []byte("x")); !d.Block || d.Protection != RequireContentType {
+		t.Errorf("body of undeclared length without Content-Type: got %+v, want %s block", d, RequireContentType)
+	}
+	r.Header.Set("Content-Type", "text/plain")
+	if d := v.ValidateUndeclaredBody(r, []byte("x")); d.Block {
+		t.Errorf("declared Content-Type was blocked: %+v", d)
 	}
 }

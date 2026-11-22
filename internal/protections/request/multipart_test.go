@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/barbacana-waf/barbacana/internal/config"
+	"github.com/barbacana-waf/barbacana/internal/protections"
 )
 
 func multipartCfg() config.Resolved {
@@ -168,5 +169,52 @@ func TestMultipartMalformedBlocked(t *testing.T) {
 				t.Errorf("disabled leaf still blocked: %+v", d)
 			}
 		})
+	}
+}
+
+// untypedFileBody builds a multipart body whose file part has no Content-Type.
+func untypedFileBody(filename string) (*bytes.Buffer, string) {
+	body := &bytes.Buffer{}
+	w := multipart.NewWriter(body)
+	part, _ := w.CreatePart(map[string][]string{
+		"Content-Disposition": {fmt.Sprintf(`form-data; name="file"; filename=%q`, filename)},
+	})
+	_, _ = part.Write([]byte("data"))
+	_ = w.Close()
+	return body, w.FormDataContentType()
+}
+
+func validateUntyped(cfg config.Resolved, filename string) protections.Decision {
+	body, ct := untypedFileBody(filename)
+	r := httptest.NewRequest("POST", "/upload", body)
+	r.Header.Set("Content-Type", ct)
+	return NewMultipartValidator(cfg).Validate(context.Background(), r)
+}
+
+func TestMultipartAllowedTypesUntypedUnknownExtension(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png", "image/jpeg"}
+	for _, name := range []string{"payload", "payload.zzzunknown"} {
+		d := validateUntyped(cfg, name)
+		if !d.Block || d.Protection != MultipartAllowedTypes {
+			t.Errorf("%s: expected type block, got: %+v", name, d)
+		}
+	}
+}
+
+func TestMultipartAllowedTypesUntypedKnownExtension(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png", "image/jpeg"}
+	if d := validateUntyped(cfg, "pic.png"); d.Block {
+		t.Errorf("allowed extension should pass, got: %+v", d)
+	}
+}
+
+func TestMultipartAllowedTypesDisabled(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png"}
+	cfg.Disable[MultipartAllowedTypes] = true
+	if d := validateUntyped(cfg, "payload"); d.Block {
+		t.Errorf("disabled leaf must not block, got: %+v", d)
 	}
 }

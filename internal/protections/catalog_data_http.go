@@ -65,7 +65,7 @@ func groupHTTPCompliance() Group {
 						WhatItDoes: "Accept-Encoding length cap and illegal-value detection.",
 						WhyDisable: "Disable for clients that send long or unusual Accept-Encoding values."},
 					{ID: "http-compliance-restricted-headers", Default: On, CWE: []int{20}, RuleIDs: []string{"920450", "920451", "920490", "920510"},
-						WhatItDoes: "Restricted-header denylist — flags headers like X-Up-Devcap-Post-Charset and Cache-Control variants that aren't in the allow-list.",
+						WhatItDoes: "Restricted-header denylist — flags headers like X-Up-Devcap-Post-Charset and Cache-Control variants that aren't in the allow-list. It also blocks compressed request bodies by default, because Content-Encoding is a restricted header (CRS 920450). A route that allows Content-Encoding gets no body inspection for compressed requests: only the decompression-ratio check (gzip and deflate) looks at them, and the decompressed content is not inspected.",
 						WhyDisable: "Disable if you legitimately send headers in the restricted list — for example, Cache-Control with non-standard directives."},
 					{ID: "http-compliance-range-header", Default: On, CWE: []int{400}, RuleIDs: []string{"920190", "920200", "920201", "920202", "920660"},
 						WhatItDoes: "Range header anomalies — invalid last-byte values, too many byte-ranges, obsolete Request-Range header.",

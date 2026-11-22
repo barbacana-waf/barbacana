@@ -139,16 +139,12 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		server["read_min_rate"] = *v
 	}
 
-	// HTTP/2 hardening.
-	if c.Global.Protocol.HTTP2MaxConcurrentStreams != nil ||
-		c.Global.Protocol.HTTP2MaxDecodedHeaderBytes != nil {
-		h2 := map[string]any{}
-		if c.Global.Protocol.HTTP2MaxConcurrentStreams != nil {
-			h2["max_concurrent_streams"] = *c.Global.Protocol.HTTP2MaxConcurrentStreams
-		}
-		if c.Global.Protocol.HTTP2MaxDecodedHeaderBytes != nil {
-			h2["max_header_list_size"] = *c.Global.Protocol.HTTP2MaxDecodedHeaderBytes
-		}
+	// Protocols: the auto-TLS modes keep Caddy's default list (HTTP/1.1,
+	// HTTP/2 and HTTP/3). Plain-HTTP mode sits behind a load balancer and
+	// also accepts cleartext HTTP/2. Caddy has no setting for the HTTP/2
+	// stream, header-list or CONTINUATION limits, so the http2_* keys are
+	// deprecated and not compiled (see warnDeprecatedProtocolKeys).
+	if mode3 {
 		server["protocols"] = []string{"h1", "h2", "h2c"}
 	}
 
@@ -215,6 +211,12 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 	transport := map[string]any{
 		"protocol":    "http",
 		"compression": false,
+	}
+	// upstream_timeout bounds connecting and waiting for the response
+	// headers. It does not bound the response body.
+	if r.UpstreamTimeout != "" {
+		transport["dial_timeout"] = r.UpstreamTimeout
+		transport["response_header_timeout"] = r.UpstreamTimeout
 	}
 	if u.Scheme == "https" {
 		transport["tls"] = map[string]any{}

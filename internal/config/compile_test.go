@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -412,5 +415,76 @@ func TestValidateUpstreamComponents(t *testing.T) {
 		if _, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: " + up + "\n"); err != nil {
 			t.Errorf("upstream %q: unexpected error %v", up, err)
 		}
+	}
+}
+
+// Auto-TLS modes leave Caddy's default protocol list (which includes
+// HTTP/3); only plain-HTTP mode sets it, and it keeps h2c there.
+func TestCompileProtocolsPerMode(t *testing.T) {
+	const routes = "routes:\n  - upstream: http://app:8000\n"
+	for _, tc := range []struct {
+		name, yaml string
+		want       []any
+	}{
+		{"mode 1", "version: v1beta1\nhost: example.com\n" + routes, nil},
+		{"mode 2", "version: v1beta1\nroutes:\n  - match: {hosts: [a.example.com]}\n    upstream: http://app:8000\n", nil},
+		{"mode 3", "version: v1beta1\nport: 8080\n" + routes, []any{"h1", "h2", "h2c"}},
+	} {
+		got := compiledProxyServer(t, tc.yaml)["protocols"]
+		if !reflect.DeepEqual(got, any(tc.want)) && (tc.want != nil || got != nil) {
+			t.Errorf("%s: protocols = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Caddy has no setting for these HTTP/2 limits, so none is emitted and
+// setting one explicitly warns that it is ignored.
+func TestHTTP2KeysDeprecated(t *testing.T) {
+	const base = "version: v1beta1\nport: 8080\nroutes:\n  - upstream: http://app:8000\n"
+	for _, key := range []string{"http2_max_concurrent_streams", "http2_max_continuation_frames", "http2_max_decoded_header_bytes"} {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		srv := compiledProxyServer(t, base+"global:\n  protocol:\n    "+key+": 5000\n")
+		slog.SetDefault(prev)
+		if !strings.Contains(buf.String(), key+" is deprecated") {
+			t.Errorf("%s: no deprecation warning: %s", key, buf.String())
+		}
+		if _, ok := srv["max_header_bytes"]; ok {
+			t.Errorf("%s: max_header_bytes must not be emitted", key)
+		}
+	}
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	compiledProxyServer(t, base)
+	slog.SetDefault(prev)
+	if strings.Contains(buf.String(), "deprecated") {
+		t.Errorf("warned without the keys set: %s", buf.String())
+	}
+}
+
+// `upstream_timeout` bounds the connect and the wait for response headers.
+func TestCompileUpstreamTimeout(t *testing.T) {
+	transportOf := func(yamlCfg string) map[string]any {
+		srv := compiledProxyServer(t, yamlCfg)
+		route := srv["routes"].([]any)[0].(map[string]any)
+		for _, h := range route["handle"].([]any) {
+			if m := h.(map[string]any); m["handler"] == "reverse_proxy" {
+				return m["transport"].(map[string]any)
+			}
+		}
+		t.Fatal("no reverse_proxy handler")
+		return nil
+	}
+	tr := transportOf("version: v1beta1\nroutes:\n  - upstream: http://app:8000\n    upstream_timeout: 7s\n")
+	for _, k := range []string{"dial_timeout", "response_header_timeout"} {
+		if tr[k] != "7s" {
+			t.Errorf("%s = %v, want 7s", k, tr[k])
+		}
+	}
+	tr = transportOf("version: v1beta1\nroutes:\n  - upstream: http://app:8000\n")
+	if tr["dial_timeout"] != "30s" || tr["response_header_timeout"] != "30s" {
+		t.Errorf("default timeouts = %v / %v, want 30s", tr["dial_timeout"], tr["response_header_timeout"])
 	}
 }

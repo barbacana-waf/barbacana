@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
@@ -54,7 +55,7 @@ func startServer(t *testing.T, path string, logger *slog.Logger) *reloader {
 		t.Fatalf("start caddy: %v", err)
 	}
 	t.Cleanup(func() { _ = caddy.Stop() })
-	return &reloader{path: path, logger: logger, resolved: resolved}
+	return &reloader{path: path, logger: logger, cfg: cfg, resolved: resolved}
 }
 
 // noKeepAlive keeps the client from reusing a pooled connection that the
@@ -204,5 +205,98 @@ func TestUnmatchedRequestGets404(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("GET %s = %d, want %d", p, resp.StatusCode, want)
 		}
+	}
+}
+
+// An upstream that accepts the request and never sends response headers
+// is cut off after upstream_timeout.
+func TestUpstreamTimeoutCutsOffSilentUpstream(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	port := freePort(t)
+	dir := t.TempDir()
+	path := dir + "/waf.yaml"
+	body := fmt.Sprintf("version: v1beta1\nport: %d\ndata_dir: %s\nroutes:\n  - id: app\n    upstream: %s\n    upstream_timeout: 1s\n",
+		port, dir+"/data", upstream.URL)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startServer(t, path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	start := time.Now()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/x", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 500 {
+		t.Errorf("status = %d, want a 5xx from the timed-out upstream", resp.StatusCode)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("response took %v, want about 1s", d)
+	}
+}
+
+// A reload that changes a restart-only setting fails as a whole, names
+// the setting, and leaves the running routes untouched.
+func TestReloadRejectsRestartOnlyChanges(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	port := freePort(t)
+	dir := t.TempDir()
+	write := func(top, routeExtra string) {
+		body := fmt.Sprintf("version: v1beta1\nport: %d\ndata_dir: %s\n%sroutes:\n  - id: app\n    upstream: %s\n%s",
+			port, dir+"/data", top, upstream.URL, routeExtra)
+		if err := os.WriteFile(dir+"/waf.yaml", []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("", "")
+	rl := startServer(t, dir+"/waf.yaml", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	applied := &rl.resolved[0]
+	running := rl.cfg
+
+	const methodsGetOnly = "    accept:\n      methods: [GET, HEAD]\n"
+	for _, tc := range []struct{ field, top string }{
+		{"metrics_port", "metrics_port: 9191\n"},
+		{"health_port", "health_port: 9192\n"},
+		{"tracing", "tracing:\n  enabled: true\n  endpoint: collector:4317\n"},
+		{"audit_log.format", "audit_log:\n  format: ecs\n"},
+	} {
+		// The route change alongside it must not be applied either.
+		write(tc.top, methodsGetOnly)
+		err := rl.reload()
+		if err == nil || !strings.Contains(err.Error(), tc.field) || !strings.Contains(err.Error(), "restart") {
+			t.Fatalf("%s: reload error = %v, want one naming the field and a restart", tc.field, err)
+		}
+		if got := post(t, port); got != http.StatusOK {
+			t.Errorf("%s: POST = %d after the failed reload, want 200 (routes changed)", tc.field, got)
+		}
+		if &rl.resolved[0] != applied || rl.cfg != running || pipeline.GetConfig("app") != applied {
+			t.Errorf("%s: reloader or registry state changed by the failed reload", tc.field)
+		}
+	}
+
+	// A routes-only change still reloads.
+	write("", methodsGetOnly)
+	if err := rl.reload(); err != nil {
+		t.Fatalf("routes-only reload: %v", err)
+	}
+	if got := post(t, port); got != http.StatusMethodNotAllowed {
+		t.Errorf("routes-only reload: POST = %d, want 405", got)
 	}
 }

@@ -435,6 +435,11 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 		return withOversize(oversize, e.buildResult(it, tx))
 	}
 
+	// Coraza cannot be interrupted, so evaluation_timeout is a measured
+	// budget. An overrun found here is counted; the verdict is already known
+	// and is not changed by it.
+	e.countOverrun(ctx)
+
 	// Collect all matched rules even without interruption (for detect-only).
 	// block=false because CRS did not actually interrupt the request.
 	decisions := e.matchedRulesToDecisions(tx, false)
@@ -442,6 +447,13 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 		Decisions:    decisions,
 		AnomalyScore: e.computeAnomalyScore(tx),
 	})
+}
+
+// countOverrun counts an evaluation that ran past its deadline.
+func (e *Engine) countOverrun(ctx context.Context) {
+	if ctx.Err() != nil {
+		metrics.EvaluationTimeoutTotal.WithLabelValues(e.routeID).Inc()
+	}
 }
 
 // withOversize puts the decisions about an oversized body ahead of the rules'.
@@ -591,7 +603,9 @@ func (e *Engine) EvaluateResponse(ctx context.Context, r *http.Request, statusCo
 			slog.DebugContext(ctx, "coraza write response body error", "err", err.Error())
 		}
 	}
-	if it, err := tx.ProcessResponseBody(); err == nil && it != nil {
+	it, err := tx.ProcessResponseBody()
+	e.countOverrun(ctx) // counted only; see Evaluate
+	if err == nil && it != nil {
 		return e.buildResult(it, tx)
 	}
 
