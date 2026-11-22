@@ -230,6 +230,10 @@ A leaf whose gap is known and accepted for now is listed in `knownGaps` in `inte
 - `empty.yaml` — a spec with zero paths, used to test that every request is rejected as undeclared.
 - Cases must cover: undeclared path, undeclared method for declared path, declared path with invalid body, declared path with invalid query param type, declared path with unlisted content type, valid request passes.
 
+## Protection matrix
+
+`tests/matrix/` drives the built binary with a table of payloads per catalog leaf, a table of harmless look-alikes and a list of disguises, and checks three fixed rules. It is where each CRS sub-protection is exercised end to end. See `matrix-tests.md`. `make test-matrix` runs it, `make test-matrix-fast` runs the fast subset that `make check` includes.
+
 ## Config contract corpus
 
 `tests/contract/configs/` holds frozen YAML configs, each with a verdict, checked by `TestConfigContract` in `cmd/config_contract_test.go` (no build tag, so `go test ./...` runs it). The test calls the same code as `barbacana --validate`.
@@ -256,7 +260,7 @@ If a bug shows up in one of these "do not test" boundaries, the fix is an upstre
 ## Running locally
 
 ```
-# Everything fast, with a summary (expectations report, preflight, fmt, vet, tests, build, black-box, lint)
+# Everything fast, with a summary (expectations report, preflight, fmt, vet, tests, build, black-box, matrix, lint)
 make check
 
 # Unit tests (fast, always run)

@@ -2,8 +2,9 @@
 # Fast local check. Run it after any change: `make check`.
 #
 # It checks its own prerequisites, runs the fast checks (expectations, rules,
-# fmt, vet, unit tests, build, integration tests, black-box tests, lint),
-# prints one line per step and ends with a summary. It does not run the network scans
+# fmt, vet, unit tests, build, integration tests, black-box tests, protection
+# matrix, lint), prints one line per step and ends with a summary. It does not
+# run the network scans
 # of `make simulate-ci`.
 #
 # Output:
@@ -23,7 +24,7 @@
 # Environment:
 #   VERIFY_SKIP="lint blackbox"   space-separated steps to skip (shown as SKIP).
 #                                 Steps: expectations rules fmt vet unit build
-#                                 integration blackbox lint
+#                                 integration blackbox matrix lint
 #   VERIFY_BASE=<ref>             base ref for the expectations step.
 set -u
 
@@ -152,6 +153,8 @@ step_integration() {
 # the rules exist. `-o build` does the same for targets that depend on build.
 step_build() { make -o rules build; }
 step_blackbox() { make -o rules -o build test-blackbox; }
+# The fast subset of the protection matrix; the full run is `make test-matrix`.
+step_matrix() { make -o rules -o build test-matrix-fast; }
 step_lint() { make lint; }
 
 # Existing expectations changed against the base ref. It only reports: it never
@@ -251,9 +254,11 @@ fi
 if [ "$build_ok" -eq 1 ]; then
 	run_step integration step_integration
 	run_step blackbox step_blackbox
+	run_step matrix step_matrix
 else
 	skip_step integration "build did not pass"
 	skip_step blackbox "build did not pass"
+	skip_step matrix "build did not pass"
 fi
 
 run_step lint step_lint

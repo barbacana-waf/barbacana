@@ -1,0 +1,11 @@
+{
+  "total_cases": 1598,
+  "max_failing": {
+    "R1": 8,
+    "R2": 1,
+    "R3": 18
+  },
+  "max_uncovered_leaves": 0,
+  "max_switchoff_failures": 8,
+  "max_not_applicable": 0
+}

@@ -186,7 +186,7 @@ Clean-traffic scenarios (valid requests pass with the protection enabled) overla
 
 ### Scoping rules
 
-- **CRS categories**: test one representative payload per *category* (e.g. one sqli, one xss, one rce, one lfi), not per sub-protection. Sub-protection coverage belongs in Go unit tests backed by the CRS test suite. The Hurl test proves the category wiring works end-to-end.
+- **CRS categories**: test one representative payload per *category* (e.g. one sqli, one xss, one rce, one lfi), not per sub-protection. Sub-protection coverage belongs in the protection matrix (`tests/matrix/`, see `matrix-tests.md`), which has payload rows per leaf and checks the audit log. The Hurl test proves the category wiring works end-to-end.
 - **Native protections** (protocol hardening, normalization, request validation, resource limits, file uploads, OpenAPI, CORS): test each individual protection since they have distinct blocking logic.
 - **Security headers** (injection and stripping): test each header individually — the config allows disabling per-header, so each needs a scenario proving the default and a scenario proving the disable.
 - **Slow-request and HTTP/2 limits** (B10): excluded from Hurl. These are Caddy server-level timeouts, not triggerable from declarative HTTP assertions. Covered in Go integration tests.
@@ -223,8 +223,8 @@ Detect-only mode does not apply to security headers (injection/stripping) — th
 
 ### What NOT to test in Hurl
 
-- Individual CRS sub-protections (e.g. all 22 sqli variants). The CRS test suite payloads cover those in Go unit tests. Hurl tests one payload per category.
-- Audit log fields, metric labels, temp file cleanup, goroutine lifecycle — these are internal behaviors tested in Go.
+- Individual CRS sub-protections (e.g. all 22 sqli variants). The protection matrix covers those. Hurl tests one payload per category.
+- Audit log fields, metric labels, temp file cleanup, goroutine lifecycle — these are internal behaviors tested in Go. (The matrix reads the audit log to check which protection matched; it does not check the log's format.)
 - Timing-dependent behaviors (slow-request timeouts, evaluation timeouts).
 - Config validation error messages.
 
