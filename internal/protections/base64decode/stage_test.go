@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -239,5 +241,42 @@ func TestStageFloodLeafDisabledDecodesPastThreshold(t *testing.T) {
 	}
 	if len(ia.POST) != maxDecodedValuesFloodOff {
 		t.Errorf("ia.POST has %d entries; want exactly %d", len(ia.POST), maxDecodedValuesFloodOff)
+	}
+}
+
+// A form encoder percent-encodes the +, / and = of a base64 value. The stage
+// must decode what the upstream will read, not the raw bytes.
+func TestStageDecodesPercentEncodedFormValues(t *testing.T) {
+	for _, payload := range []string{"^'", "?>>> ' OR 1=1--", "Ã¿Ã¿Ã¾' OR 1=1--"} {
+		enc := base64.StdEncoding.EncodeToString([]byte(payload))
+		ctx, ia := stageCtx()
+		r := httptest.NewRequest("POST", "/", nil)
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		body := "a=1&var=" + url.QueryEscape(enc) + "&b=2"
+		if d := New(map[string]bool{}).Evaluate(ctx, r, []byte(body)); d.Block {
+			t.Fatalf("unexpected block: %+v", d)
+		}
+		found := false
+		for _, p := range ia.POST {
+			found = found || p.Value == payload
+		}
+		if !found {
+			t.Errorf("payload %q (form value %q) was not decoded; got %v", payload, url.QueryEscape(enc), ia.POST)
+		}
+	}
+}
+
+// Scanning a form both parsed and raw must not count one value twice.
+func TestStageFormValuesCountOnce(t *testing.T) {
+	enc := base64.StdEncoding.EncodeToString([]byte("hello world!"))
+	var parts []string
+	for i := 0; i < maxDecodedValues-5; i++ {
+		parts = append(parts, "k"+strconv.Itoa(i)+"="+enc+strconv.Itoa(i%10))
+	}
+	ctx, _ := stageCtx()
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if d := New(map[string]bool{}).Evaluate(ctx, r, []byte(strings.Join(parts, "&"))); d.Block {
+		t.Fatalf("%d base64 form values tripped the flood limit of %d: %+v", len(parts), maxDecodedValues, d)
 	}
 }

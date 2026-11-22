@@ -75,8 +75,16 @@ func (s *Stage) Evaluate(ctx context.Context, r *http.Request, body []byte) prot
 		// A JSON body is scanned by the strings it holds, so that escaped
 		// characters are not hidden from the scan; anything else, and a
 		// body that is not valid JSON, by its bytes.
-		if protections.ClassifyMediaType(r.Header.Get("Content-Type")) != protections.MediaJSON || !scanJSONBody(body, ia, b) {
-			scanBody(body, ia, b)
+		ct := r.Header.Get("Content-Type")
+		if protections.ClassifyMediaType(ct) != protections.MediaJSON || !scanJSONBody(body, ia, b) {
+			idx := 0
+			if base, err := protections.MediaType(ct); err == nil && base == "application/x-www-form-urlencoded" {
+				// A form encoder writes the +, / and = of a base64 value as
+				// %2B, %2F and %3D, which cut the run in the raw bytes. Scan
+				// the values the upstream will read first.
+				scanFormBody(body, ia, b, &idx)
+			}
+			scanRuns(body, ia, b, &idx)
 		}
 	}
 
@@ -119,6 +127,24 @@ type budget struct {
 	count   int
 	enabled bool
 	trip    bool
+	// A form body is scanned twice, parsed and raw. recording is on during
+	// the parsed pass, which notes what it emitted in seen; the raw pass then
+	// skips those values, so one value is not counted twice. Repeats within
+	// a pass still count.
+	recording bool
+	seen      map[string]bool
+}
+
+// fresh reports whether a decoded body value should be emitted.
+func (b *budget) fresh(decoded string) bool {
+	if b.recording {
+		if b.seen == nil {
+			b.seen = map[string]bool{}
+		}
+		b.seen[decoded] = true
+		return true
+	}
+	return !b.seen[decoded]
 }
 
 func newBudget(max int, enabled bool) *budget {

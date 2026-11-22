@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -1665,5 +1666,33 @@ func TestIntegration_Base64PlainBodyLimitedToInspectionWindow(t *testing.T) {
 	ia := runBase64Stage(t, h, body, "text/plain")
 	if len(ia.POST) != 0 {
 		t.Errorf("base64 beyond max_inspect_size was decoded: %v", ia.POST)
+	}
+}
+
+// The same request must always get the same answer. With a duplicated form
+// parameter (harmless value first, attack second) next to another parameter,
+// the rule engine's transformation cache could hand a rule the harmless value
+// in place of the attack, and the request passed about one time in ten.
+func TestIntegration_DuplicatedParameterIsBlockedEveryTime(t *testing.T) {
+	// The duplicate-parameter leaf is off so that only the attack rule
+	// stands between the request and the upstream.
+	h := provisionHandler(t, testResolved("dup-param", false, []string{"http-attacks-duplicate-parameters"}))
+	body := "zz=1&cmd=ok&cmd=" + url.QueryEscape(":(){:|:&};:")
+	passed := 0
+	const sends = 400
+	for i := 0; i < sends; i++ {
+		r := httptest.NewRequest("POST", "http://example.com/run", strings.NewReader(body))
+		r.Header.Set("Host", "example.com")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("User-Agent", "Mozilla/5.0")
+		r.Header.Set("Accept", "*/*")
+		rec := httptest.NewRecorder()
+		_ = h.ServeHTTP(rec, r, upstreamHandler)
+		if rec.Code == http.StatusOK {
+			passed++
+		}
+	}
+	if passed != 0 {
+		t.Errorf("%d of %d identical attack requests reached the upstream", passed, sends)
 	}
 }
