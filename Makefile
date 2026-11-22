@@ -5,7 +5,7 @@ include versions.mk
         rules rules-clean \
         image image-publish sbom sign attest verify verify-attestation scan scan-deps govulncheck \
         validate render-config run clean \
-        tools tools-security simulate-ci
+        tools tools-security simulate-ci check
 
 # BARBACANA_VERSION comes from versions.mk. Override only for local smoke tests.
 VERSION ?= $(BARBACANA_VERSION)
@@ -271,6 +271,9 @@ render-config: build ## Print compiled Caddy JSON for CFG (default: configs/exam
 
 run: build ## Run locally with the example config
 	./barbacana --config configs/example.yaml
+
+check: ## Fast local checks (preflight, fmt, vet, tests, build, black-box, lint); summary in .cache/verify/summary.json
+	./scripts/verify.sh
 
 ## Run all CI checks locally (no image, no publish)
 simulate-ci: rules lint vet tidy test build test-integration test-blackbox test-ratelimit scan-deps govulncheck

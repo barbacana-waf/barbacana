@@ -53,7 +53,7 @@ surfaces that must be updated in the same PR.
   `barbacana --catalog` for the rendered reference.
 - Never expose Caddy config, Caddyfile syntax, or CRS rule IDs in 
   user-facing interfaces (config, CLI output, error messages, logs).
-- Run `go vet ./...` and `go test ./...` before considering a task done.
+- Run `make check` before considering a task done; it reports missing tools itself.
 
 ## Key paths
 

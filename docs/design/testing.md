@@ -241,6 +241,9 @@ If a bug shows up in one of these "do not test" boundaries, the fix is an upstre
 ## Running locally
 
 ```
+# Everything fast, with a summary (preflight, fmt, vet, tests, build, black-box, lint)
+make check
+
 # Unit tests (fast, always run)
 go test ./...
 
