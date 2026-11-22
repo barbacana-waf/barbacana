@@ -8,7 +8,7 @@ func groupLocalFileAccess() Group {
 		WhyDisable:  "Disable carefully when your app doesn't read filesystem based on user input — for example, a fully containerized service with no filesystem access from request inputs. Rare.",
 		Leaves: []Leaf{
 			{ID: "local-file-access-dot-dot-paths", Default: On, CWE: []int{22, 23}, RuleIDs: []string{"930100", "930110"},
-				WhatItDoes: "Detects classic path-traversal sequences (../, ..\\, /.../, encoded variants).",
+				WhatItDoes: "Blocks a request whose decoded URL path contains a `..` segment (`../`, `..\\`, percent-encoded variants), and detects traversal sequences in other inputs. `..` inside a longer segment (`/a/..b`, `/file..txt`) and `...` are not traversal.",
 				WhyDisable: "Disable if your app legitimately accepts ../-containing inputs — for example, a path-rewriting tool."},
 			{ID: "local-file-access-os-files", Default: On, CWE: []int{22, 200}, RuleIDs: []string{"930120", "930121"},
 				WhatItDoes: "Detects attempts to access OS system files (/etc/passwd, /proc/self/environ, C:\\Windows\\system32\\drivers\\etc\\hosts).",

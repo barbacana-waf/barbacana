@@ -105,6 +105,18 @@ func validateRoute(i int, r Route, prefix string, allNames map[string]bool, seen
 			if u.Host == "" {
 				add("upstream: missing host")
 			}
+			if u.User != nil {
+				add("upstream: user info is not allowed")
+			}
+			if u.Path != "" && u.Path != "/" {
+				add("upstream: path is not allowed (use rewrite to change the upstream path)")
+			}
+			if u.RawQuery != "" || u.ForceQuery {
+				add("upstream: query is not allowed")
+			}
+			if u.Fragment != "" {
+				add("upstream: fragment is not allowed")
+			}
 		}
 	}
 

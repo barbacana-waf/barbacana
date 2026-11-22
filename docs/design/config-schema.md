@@ -282,7 +282,7 @@ routes:
     match:                           # optional; if omitted, matches all requests
       hosts: [api.example.com]       # optional; default: match any host
       paths: ["/v1/*"]               # optional; default: match any path
-    upstream: http://backend:8000    # required
+    upstream: http://backend:8000    # required; http or https (TLS, certificate verified); scheme+host[:port] only
     upstream_timeout: 30s            # optional, default: 30s
 
     rewrite:                         # optional
@@ -396,6 +396,8 @@ type RewriteCfg struct {
 | `routes[].cors.max_age` | int (seconds) | `600` | `>= 0`, `<= 86400` |
 | `routes[].error_response.body` | string | — (use default JSON body) | Go `text/template`; only `{{.RequestID}}` and `{{.Timestamp}}` are exposed. Compiled at config-load time — a parse error fails validation. Status code and headers are not configurable; see `architecture.md` §"Error responses" |
 | `routes[].rate_limit` | object | inherit from `global.rate_limit` (or off) | when present, **replaces** the global block — no field-level merging |
+
+The OpenAPI spec's top-level `servers` list is not used: requests are matched on path and method only, whatever hosts or base paths the spec declares. Security requirements in the spec are not evaluated either; Barbacana does not check credentials, so a spec that declares `security` validates like one that does not.
 
 ## The `disable` and `enable` lists
 

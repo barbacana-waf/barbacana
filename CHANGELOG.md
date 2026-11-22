@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The base64 decoding stage now scans only what Coraza inspects (within `max_inspect_size`, multipart file contents excluded), and with `base64-decoding-flood` disabled stops at 1000 decoded values per request, with a warning in the log, instead of having no limit.
 - `global.protocol.slow_request_min_rate_bps` (default 1024, `0` disables) is now applied: it is compiled to the Caddy server's `read_min_rate`, so a request body that averages below that rate is cut off, in addition to Caddy's 1-minute stall timeout. Before, a client could send headers and then drip the body.
 
+- An `https://` upstream is now dialled with TLS and normal certificate verification (before, it was dialled in plaintext), and a URL without a port gets 80 or 443 from its scheme. An upstream URL with user info, a path, a query or a fragment is now a load error.
+
+- OpenAPI violations are now classified by error type instead of message text, and every violation counts: a request is blocked if any violation remains after disabled leaves are removed (reported in the order content type, parameters, body). A method the spec does not declare is now reported as `openapi-method-not-in-spec` (405) instead of `openapi-path-not-in-spec` (404).
+
+- A route whose OpenAPI spec declares `security` no longer blocks every request as a body mismatch, and a spec with a `servers` entry no longer returns 404 on every path: security requirements are satisfied by a no-op (credentials are not evaluated) and `servers` is ignored for matching.
+
+- A request whose decoded path contains a `..` segment (literal, percent-encoded or with backslashes) is now blocked under `local-file-access-dot-dot-paths`; before, the path was only cleaned for inspection and the traversal reached the upstream. `/a/..b/c`, `/a/.../b` and `/file..txt` are not blocked.
+
 ### Fixed
 
 - Every route now has a unique effective ID: an explicit `id`, else one generated from its first path, else its first host, else `default`. Two routes that end up with the same ID (for example `/admin/*` and `/admin*`, or two host-only routes) used to silently share one policy; they now fail to load, with a message asking for an explicit `id` on both. Configurations that relied on this no longer load.

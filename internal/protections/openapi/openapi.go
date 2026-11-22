@@ -3,10 +3,10 @@ package openapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
@@ -47,6 +47,17 @@ func NewValidator(specPath string, routeCfg config.Resolved) (*Validator, error)
 		return nil, fmt.Errorf("validate openapi spec %s: %w", specPath, err)
 	}
 
+	// Barbacana matches on path and method only: the spec's servers list
+	// (hosts and base paths) is ignored, including per-path and
+	// per-operation overrides.
+	doc.Servers = nil
+	for _, item := range doc.Paths.Map() {
+		item.Servers = nil
+		for _, op := range item.Operations() {
+			op.Servers = nil
+		}
+	}
+
 	router, err := gorillamux.NewRouter(doc)
 	if err != nil {
 		return nil, fmt.Errorf("create openapi router: %w", err)
@@ -82,48 +93,18 @@ func NewValidator(specPath string, routeCfg config.Resolved) (*Validator, error)
 func (v *Validator) Validate(ctx context.Context, r *http.Request) protections.Decision {
 	route, pathParams, err := v.router.FindRoute(r)
 	if err != nil {
-		// Path not found in spec.
-		if !protections.IsDisabled(OpenAPIPath, v.disabled) {
-			if v.shadowLog {
-				slog.InfoContext(ctx, "shadow API: undeclared path",
-					"route", v.routeID,
-					"path", r.URL.Path,
-					"method", r.Method,
-				)
-			}
-			if v.detectOnly {
-				return protections.Allow()
-			}
-			return protections.Decision{
-				Block:      true,
-				Protection: OpenAPIPath,
-				Reason:     fmt.Sprintf("path %s not declared in spec", r.URL.Path),
-			}
-		}
-		return protections.Allow()
+		return v.routeError(ctx, r, err)
 	}
 
-	// Method check.
-	if !protections.IsDisabled(OpenAPIMethod, v.disabled) {
-		if route.Operation == nil {
-			if v.detectOnly {
-				return protections.Allow()
-			}
-			return protections.Decision{
-				Block:      true,
-				Protection: OpenAPIMethod,
-				Reason:     fmt.Sprintf("method %s not declared for path %s", r.Method, r.URL.Path),
-			}
-		}
-	}
-
-	// Build validation input.
 	input := &openapi3filter.RequestValidationInput{
 		Request:    r,
 		PathParams: pathParams,
 		Route:      route,
 		Options: &openapi3filter.Options{
 			MultiError: true,
+			// Barbacana does not evaluate credentials: security
+			// requirements in the spec are satisfied by a no-op.
+			AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
 		},
 	}
 
@@ -132,43 +113,85 @@ func (v *Validator) Validate(ctx context.Context, r *http.Request) protections.D
 		return protections.Allow()
 	}
 
-	// Classify the error.
-	errMsg := validationErr.Error()
-	protection := classifyError(errMsg, v.disabled)
-	if protection == "" {
+	// Classify every violation, drop the ones whose leaf is disabled and
+	// report the first remaining one in a fixed order.
+	found := map[string]bool{}
+	for _, e := range flattenErrors(validationErr) {
+		found[classifyError(e)] = true
+	}
+	for _, leaf := range []string{OpenAPIContentType, OpenAPIParams, OpenAPIBody} {
+		if !found[leaf] || protections.IsDisabled(leaf, v.disabled) {
+			continue
+		}
+		if v.detectOnly {
+			return protections.Allow()
+		}
+		return protections.Decision{
+			Block:      true,
+			Protection: leaf,
+			Reason:     validationErr.Error(),
+		}
+	}
+	return protections.Allow()
+}
+
+// routeError maps a router error to the method leaf (the path exists but
+// not for this method) or the path leaf (anything else).
+func (v *Validator) routeError(ctx context.Context, r *http.Request, err error) protections.Decision {
+	leaf, reason := OpenAPIPath, fmt.Sprintf("path %s not declared in spec", r.URL.Path)
+	var re *routers.RouteError
+	if errors.As(err, &re) && re == routers.ErrMethodNotAllowed {
+		leaf, reason = OpenAPIMethod, fmt.Sprintf("method %s not declared for path %s", r.Method, r.URL.Path)
+	}
+	if protections.IsDisabled(leaf, v.disabled) {
 		return protections.Allow()
 	}
-
+	if leaf == OpenAPIPath && v.shadowLog {
+		slog.InfoContext(ctx, "shadow API: undeclared path",
+			"route", v.routeID,
+			"path", r.URL.Path,
+			"method", r.Method,
+		)
+	}
 	if v.detectOnly {
 		return protections.Allow()
 	}
-	return protections.Decision{
-		Block:      true,
-		Protection: protection,
-		Reason:     errMsg,
-	}
+	return protections.Decision{Block: true, Protection: leaf, Reason: reason}
 }
 
-func classifyError(msg string, disabled map[string]bool) string {
-	lower := strings.ToLower(msg)
+// flattenErrors expands (possibly nested) multi-errors into single errors.
+func flattenErrors(err error) []error {
+	switch e := err.(type) {
+	case openapi3.MultiError:
+		var out []error
+		for _, inner := range e {
+			out = append(out, flattenErrors(inner)...)
+		}
+		return out
+	case interface{ Unwrap() []error }:
+		var out []error
+		for _, inner := range e.Unwrap() {
+			out = append(out, flattenErrors(inner)...)
+		}
+		return out
+	}
+	return []error{err}
+}
+
+// classifyError maps one kin-openapi violation to a leaf by its type and
+// fields, never by message text. Unknown errors count as a body mismatch.
+func classifyError(err error) string {
+	var re *openapi3filter.RequestError
+	if !errors.As(err, &re) {
+		return OpenAPIBody
+	}
 	switch {
-	case strings.Contains(lower, "content type"):
-		if !protections.IsDisabled(OpenAPIContentType, disabled) {
-			return OpenAPIContentType
-		}
-	case strings.Contains(lower, "request body"):
-		if !protections.IsDisabled(OpenAPIBody, disabled) {
-			return OpenAPIBody
-		}
-	case strings.Contains(lower, "parameter"):
-		if !protections.IsDisabled(OpenAPIParams, disabled) {
-			return OpenAPIParams
-		}
-	default:
-		if !protections.IsDisabled(OpenAPIBody, disabled) {
-			return OpenAPIBody
-		}
+	case re.Parameter != nil:
+		return OpenAPIParams
+	case re.RequestBody != nil && re.Err == nil && re.Reason != "":
+		// kin-openapi signals an unexpected Content-Type as a body error
+		// with a reason and no cause; every other body error has a cause.
+		return OpenAPIContentType
 	}
-	return ""
+	return OpenAPIBody
 }
-

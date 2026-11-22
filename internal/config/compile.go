@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -187,7 +188,24 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 		"route_id": routeID,
 	})
 
-	upstream := map[string]any{"dial": u.Host}
+	// The scheme decides TLS and the default port. https upstreams are
+	// dialled with TLS and normal certificate verification; there is no
+	// option to skip verification.
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	upstream := map[string]any{"dial": net.JoinHostPort(u.Hostname(), port)}
+	transport := map[string]any{
+		"protocol":    "http",
+		"compression": false,
+	}
+	if u.Scheme == "https" {
+		transport["tls"] = map[string]any{}
+	}
 	proxy := map[string]any{
 		"handler":   "reverse_proxy",
 		"upstreams": []map[string]any{upstream},
@@ -199,10 +217,7 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 		// then receives a compressed body it never asked for.
 		// Caddy's `compression: false` maps to DisableCompression=true
 		// and prevents that injection.
-		"transport": map[string]any{
-			"protocol":    "http",
-			"compression": false,
-		},
+		"transport": transport,
 	}
 	handle = append(handle, proxy)
 

@@ -355,3 +355,62 @@ func TestValidateSlowRequestMinRate(t *testing.T) {
 		t.Errorf("negative rate should be rejected naming the key, got: %v", err)
 	}
 }
+
+// The upstream scheme decides TLS and the default port.
+func TestCompileUpstreamSchemeAndPort(t *testing.T) {
+	cases := []struct {
+		upstream string
+		dial     string
+		tls      bool
+	}{
+		{"http://app:8000", "app:8000", false},
+		{"http://app", "app:80", false},
+		{"https://app:8443", "app:8443", true},
+		{"https://app", "app:443", true},
+		{"https://[::1]", "[::1]:443", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.upstream, func(t *testing.T) {
+			srv := compiledProxyServer(t, "version: v1beta1\nroutes:\n  - upstream: "+tc.upstream+"\n")
+			handle := srv["routes"].([]any)[0].(map[string]any)["handle"].([]any)
+			var proxy map[string]any
+			for _, h := range handle {
+				if m := h.(map[string]any); m["handler"] == "reverse_proxy" {
+					proxy = m
+				}
+			}
+			dial := proxy["upstreams"].([]any)[0].(map[string]any)["dial"]
+			if dial != tc.dial {
+				t.Errorf("dial = %v, want %v", dial, tc.dial)
+			}
+			transport := proxy["transport"].(map[string]any)
+			tlsBlock, hasTLS := transport["tls"]
+			if hasTLS != tc.tls {
+				t.Errorf("tls present = %v, want %v", hasTLS, tc.tls)
+			}
+			if hasTLS {
+				m, _ := tlsBlock.(map[string]any)
+				if _, ok := m["insecure_skip_verify"]; ok {
+					t.Error("tls must not set insecure_skip_verify")
+				}
+			}
+		})
+	}
+}
+
+// Upstream URLs carrying anything but scheme and host are rejected.
+func TestValidateUpstreamComponents(t *testing.T) {
+	for _, up := range []string{
+		"http://user:pw@app:8000", "http://user@app", "http://app/api", "http://app:8000/v1/",
+		"http://app?x=1", "http://app#frag", "https://app/path",
+	} {
+		if _, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: " + up + "\n"); err == nil {
+			t.Errorf("upstream %q: expected load error", up)
+		}
+	}
+	for _, up := range []string{"http://app", "http://app/", "https://app:8443/"} {
+		if _, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: " + up + "\n"); err != nil {
+			t.Errorf("upstream %q: unexpected error %v", up, err)
+		}
+	}
+}
