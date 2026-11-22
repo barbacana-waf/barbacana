@@ -6,8 +6,8 @@ import (
 	"context"
 	"io"
 	"net/http/httptest"
-	"strings"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,9 +20,9 @@ func resourceCfg() config.Resolved {
 		Disable: map[string]bool{},
 		Inspection: config.ResolvedInspection{
 			DecompressionRatioLimit: 100,
-			MaxMemoryBuffer:        1024, // 1KB
-			MaxInspectSize:         128 * 1024,
-			EvaluationTimeout:      50 * time.Millisecond,
+			MaxMemoryBuffer:         1024, // 1KB
+			MaxInspectSize:          128 * 1024,
+			EvaluationTimeout:       50 * time.Millisecond,
 		},
 	}
 }

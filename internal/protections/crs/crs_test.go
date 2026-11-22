@@ -191,12 +191,12 @@ func TestRuleIDToSubProtection(t *testing.T) {
 		{955400, "web-shell-detection"},
 		{956100, "ruby-data-leakage-version-info"},
 		{956110, "ruby-data-leakage-source-code"},
-		{901000, ""},  // orchestration, not mapped
-		{955010, ""},  // 955 content-encoding gate (orchestration)
-		{955011, ""},  // 955 paranoia marker (orchestration)
-		{956010, ""},  // 956 content-encoding gate (orchestration)
-		{980099, ""},  // 980 correlation rule (orchestration)
-		{980170, ""},  // 980 correlation rule (orchestration)
+		{901000, ""}, // orchestration, not mapped
+		{955010, ""}, // 955 content-encoding gate (orchestration)
+		{955011, ""}, // 955 paranoia marker (orchestration)
+		{956010, ""}, // 956 content-encoding gate (orchestration)
+		{980099, ""}, // 980 correlation rule (orchestration)
+		{980170, ""}, // 980 correlation rule (orchestration)
 	}
 	for _, tc := range cases {
 		got := RuleIDToSubProtection(tc.ruleID)

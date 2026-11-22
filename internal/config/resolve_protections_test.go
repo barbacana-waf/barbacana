@@ -18,12 +18,12 @@ func TestEnableDisableInteraction(t *testing.T) {
 		off  bool // true = effectively disabled
 	}
 	cases := []struct {
-		name        string
-		gDisable    []string
-		gEnable     []string
-		rDisable    []string
-		rEnable     []string
-		assertions  []leafState
+		name       string
+		gDisable   []string
+		gEnable    []string
+		rDisable   []string
+		rEnable    []string
+		assertions []leafState
 	}{
 		// ── Single-layer cases ─────────────────────────────────────
 
@@ -95,9 +95,9 @@ func TestEnableDisableInteraction(t *testing.T) {
 			gDisable: []string{"sql"},
 			gEnable:  []string{"sql-injection"},
 			assertions: []leafState{
-				{"sql-injection-generic", false},  // L2 enable wins
+				{"sql-injection-generic", false}, // L2 enable wins
 				{"sql-injection-union-select", false},
-				{"sql-data-leakage-mssql", true},  // sibling bucket still off
+				{"sql-data-leakage-mssql", true}, // sibling bucket still off
 			},
 		},
 		{
@@ -105,7 +105,7 @@ func TestEnableDisableInteraction(t *testing.T) {
 			gEnable:  []string{"sql-injection"},
 			gDisable: []string{"sql-injection-quotes-in-text"},
 			assertions: []leafState{
-				{"sql-injection-quotes-in-text", true},   // leaf disable wins
+				{"sql-injection-quotes-in-text", true},    // leaf disable wins
 				{"sql-injection-comments-in-json", false}, // bucket-wide enable holds
 			},
 		},
@@ -126,8 +126,8 @@ func TestEnableDisableInteraction(t *testing.T) {
 			gDisable: []string{"sql"},
 			rDisable: []string{"javascript-injection-eval"},
 			assertions: []leafState{
-				{"sql-injection-generic", true},      // global L1 disable holds
-				{"javascript-injection-eval", true},  // route leaf disable
+				{"sql-injection-generic", true},           // global L1 disable holds
+				{"javascript-injection-eval", true},       // route leaf disable
 				{"javascript-prototype-pollution", false}, // unrelated leaf in same family stays on
 			},
 		},
@@ -136,8 +136,8 @@ func TestEnableDisableInteraction(t *testing.T) {
 			gDisable: []string{"sql"},
 			rEnable:  []string{"sql-injection-backticks"},
 			assertions: []leafState{
-				{"sql-injection-backticks", false},  // leaf enable wins
-				{"sql-injection-generic", true},     // family disable holds
+				{"sql-injection-backticks", false}, // leaf enable wins
+				{"sql-injection-generic", true},    // family disable holds
 			},
 		},
 		{
@@ -145,7 +145,7 @@ func TestEnableDisableInteraction(t *testing.T) {
 			gDisable: []string{"sql-injection-backticks"},
 			rEnable:  []string{"sql-injection"},
 			assertions: []leafState{
-				{"sql-injection-backticks", true},   // global leaf disable wins
+				{"sql-injection-backticks", true},       // global leaf disable wins
 				{"sql-injection-quotes-in-text", false}, // L2 enable lifts other off-by-default leaves
 			},
 		},
@@ -153,12 +153,12 @@ func TestEnableDisableInteraction(t *testing.T) {
 		// ── Default state preserved when no directive applies ──────
 
 		{
-			name:    "no directives: catalog defaults preserved",
+			name: "no directives: catalog defaults preserved",
 			assertions: []leafState{
-				{"sql-injection-generic", false},        // default on
-				{"sql-injection-quotes-in-text", true},  // default off
-				{"response-headers-add-hsts", false},    // default on
-				{"response-headers-add-coop", true},     // default off (per the catalog as transcribed)
+				{"sql-injection-generic", false},       // default on
+				{"sql-injection-quotes-in-text", true}, // default off
+				{"response-headers-add-hsts", false},   // default on
+				{"response-headers-add-coop", true},    // default off (per the catalog as transcribed)
 			},
 		},
 

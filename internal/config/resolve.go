@@ -5,7 +5,6 @@ import (
 	"strings"
 	"text/template"
 	"time"
-
 )
 
 // ResolveTracing collapses the YAML tracing block into the struct
