@@ -168,7 +168,7 @@ global:
   accept:
     methods: [GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS]
     content_types: []                # empty = all; values are MIME types; gates which parsers run
-    max_body_size: 10MB
+    max_body_size: 10MB              # hard cap in every mode; each body is buffered in memory, so peak memory is roughly concurrent requests x max_body_size
     max_url_length: 8192
     max_header_size: 16KB
     max_header_count: 100
@@ -197,7 +197,7 @@ global:
   # ── Wire-level behavior ──────────────────────────────────
   protocol:
     slow_request_header_timeout: 10s
-    slow_request_min_rate_bps: 1024       # not applied yet
+    slow_request_min_rate_bps: 1024       # bytes/s, average from the start of the body read; 0 = off
     http2_max_concurrent_streams: 100
     http2_max_continuation_frames: 32     # not applied yet
     http2_max_decoded_header_bytes: 65536
@@ -237,7 +237,7 @@ type Global struct {
 | `global.enable` | []string | `[]` | every entry must resolve to a catalog ID (L1, L2, or leaf); cannot literally collide with the same-level `disable` list |
 | `global.accept.methods` | []string | standard 7 | each must be a valid HTTP method |
 | `global.accept.content_types` | []string | `[]` (all) | each must be valid MIME type syntax |
-| `global.accept.max_body_size` | byte size | `10MB` | `> 0`, `<= 1GB` |
+| `global.accept.max_body_size` | byte size | `10MB` | `> 0`, `<= 1GB`. A larger body is refused with 413 in blocking mode. In detect_only, or with `request-validation-max-body-size` disabled, it is forwarded whole with only its first `max_body_size` bytes inspected; the rest is streamed, never buffered. Peak memory is roughly concurrent requests x `max_body_size` |
 | `global.accept.max_url_length` | int | `8192` | `>= 512`, `<= 65536` |
 | `global.accept.max_header_size` | byte size | `16KB` | `>= 4KB`, `<= 1MB` |
 | `global.accept.max_header_count` | int | `100` | `>= 10`, `<= 1000` |
@@ -255,7 +255,7 @@ type Global struct {
 | `global.multipart.allowed_types` | []string | `[]` (all) | MIME type syntax |
 | `global.multipart.double_extension` | bool | `true` | — |
 | `global.protocol.slow_request_header_timeout` | duration | `10s` | `>= 1s` |
-| `global.protocol.slow_request_min_rate_bps` | int | `1024` | `>= 0`. **Not applied yet**: accepted and validated, but slow request bodies are not limited |
+| `global.protocol.slow_request_min_rate_bps` | int | `1024` | `>= 0`; `0` disables the rate check. Compiled to the Caddy server's `read_min_rate`: a request body whose average rate since the start of the read falls below this is cut off. Independently, Caddy's default `read_idle_timeout` (1 minute, not configurable here) cuts a body that stalls that long. Both apply to HTTP/1 and to HTTP/2 streams, through a deadline on the request body that is reset on every read, so a slow upload that keeps making progress is not cut by a total-time limit. A request without a body, such as a WebSocket upgrade, is not affected, and neither is a connection after it has been upgraded |
 | `global.protocol.http2_max_concurrent_streams` | int | `100` | `>= 1` |
 | `global.protocol.http2_max_continuation_frames` | int | `32` | `>= 1`. **Not applied yet**: accepted and validated, but the Go HTTP/2 server's own CONTINUATION limit applies |
 | `global.protocol.http2_max_decoded_header_bytes` | int | `65536` | `>= 4096` |

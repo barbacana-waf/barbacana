@@ -26,37 +26,37 @@ import (
 
 // readBody buffers the request body for stages that need to inspect it.
 //
-// A declared-length body (Content-Length > 0) is read in full: the earlier
-// request validation already rejected an oversized one in blocking mode, and
-// truncating it here would break the framing forwarded to the upstream.
-//
-// An undeclared-length body (chunked) has not been bounded by anything yet,
-// so the read is capped at maxBodySize+1 bytes and oversized reports whether
-// the cap was hit; the caller then refuses the request (body-size-guard in
-// handler.go). r.ContentLength is left at -1 on purpose, as CRS's protocol
-// rules (920180/920181) reason about it.
+// The read is capped at maxBodySize+1 bytes for every framing, so memory per
+// request is bounded whatever the mode and whether or not
+// request-validation-max-body-size is enabled. rest is nil when the whole body
+// was read. When the cap was hit, rest is the unread remainder: the caller
+// either refuses the request (body-size-guard in handler.go) or inspects the
+// bytes read and forwards them followed by rest, which is streamed, never
+// buffered.
+// r.ContentLength is left untouched: for chunked bodies it stays -1 on
+// purpose, as CRS's protocol rules (920180/920181) reason about it.
 //
 // A read error (for example an invalid chunk-size line) is returned: the
 // message is broken, so the handler answers 400 in every mode and the request
 // goes no further. It is logged and counted (waf_body_inspection_skipped_total).
-func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, oversized bool, err error) {
+func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, rest io.Reader, err error) {
 	if r.Body == nil || r.ContentLength == 0 {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	maxBodySize := h.resolved.Accept.MaxBodySize
+	orig := r.Body
 
-	if r.ContentLength > 0 {
-		body, err = io.ReadAll(r.Body)
-	} else {
-		body, err = io.ReadAll(io.LimitReader(r.Body, maxBodySize+1))
-	}
+	body, err = io.ReadAll(io.LimitReader(orig, maxBodySize+1))
 	if err != nil {
 		slog.WarnContext(ctx, "request body could not be read; rejecting the request", "err", err.Error())
 		metrics.BodyInspectionSkippedTotal.WithLabelValues(h.resolved.ID).Inc()
-		return nil, false, err
+		return nil, nil, err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	return body, r.ContentLength < 0 && int64(len(body)) > maxBodySize, nil
+	if int64(len(body)) > maxBodySize {
+		return body, orig, nil
+	}
+	return body, nil, nil
 }
 
 // runBodyUnreadable answers 400 for a body that could not be read, whatever the
@@ -122,31 +122,51 @@ func (h *Handler) runRequestValidation(ctx context.Context, w http.ResponseWrite
 	return stageOutcome{}
 }
 
-// runBodySizeGuard fires only when readBody reports the body hit its cap —
-// i.e. the request had no usable declared Content-Length (chunked
-// Transfer-Encoding or similar), so runRequestValidation's own body-size
-// check (gated on ContentLength > 0) never ran. Reuses the
-// request-validation-max-body-size canonical name: this is the same
-// protection closing the one bypass its ContentLength-based check cannot
-// see, not a separate one.
+// runUndeclaredBody applies require-content-type to a body of undeclared
+// length, which runRequestValidation cannot judge before the body is read.
+func (h *Handler) runUndeclaredBody(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	d := h.reqValidator.ValidateUndeclaredBody(r, body)
+	if !d.Block {
+		return stageOutcome{}
+	}
+	ac.addDecision(d)
+	if h.blockingMode() {
+		return stageOutcome{block: d}
+	}
+	slog.DebugContext(ctx, "detect-only: request validation", "protection", d.Protection, "reason", d.Reason)
+	return stageOutcome{}
+}
+
+// runBodySizeGuard fires when readBody reports the body hit its cap. For a
+// declared Content-Length, runRequestValidation has already refused the
+// request in blocking mode; this guard covers undeclared lengths (chunked
+// Transfer-Encoding), which that check (gated on ContentLength > 0) cannot
+// see. Reuses the request-validation-max-body-size canonical name: this is
+// the same protection closing the gap its ContentLength-based check leaves,
+// not a separate one.
 //
-// It blocks whatever the mode and even with the leaf disabled: the body was
-// only read up to the cap, and letting it through would mean either
-// buffering an unbounded body or forwarding one nothing has inspected.
+// In blocking mode with the leaf enabled the request is refused with 413. In
+// detect_only the decision is recorded and the request goes on; with the leaf
+// disabled nothing is recorded. Either way the stages then inspect only the
+// first max_body_size bytes, marked with protections.WithBodyCut, and the
+// handler streams the rest to the upstream without reading it, so memory stays
+// bounded and nothing is blocked that the operator did not ask to block.
 func (h *Handler) runBodySizeGuard(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	if protections.IsDisabled(request.MaxBodySize, h.resolved.Disable) {
+		return stageOutcome{}
+	}
 	d := protections.Decision{
 		Block:      true,
 		Protection: request.MaxBodySize,
-		Reason:     fmt.Sprintf("chunked body exceeds max_body_size (%d bytes)", h.resolved.Accept.MaxBodySize),
-	}
-	// The audit entry names the leaf, which reads as a contradiction where
-	// the operator disabled it or runs the route detect-only. Say why there.
-	if protections.IsDisabled(request.MaxBodySize, h.resolved.Disable) || !h.blockingMode() {
-		slog.WarnContext(ctx, "chunked body over max_body_size refused; this applies in every mode and even with the leaf disabled, raise accept.max_body_size to allow it",
-			"protection", d.Protection, "max_body_size", h.resolved.Accept.MaxBodySize)
+		Reason:     fmt.Sprintf("body exceeds max_body_size (%d bytes)", h.resolved.Accept.MaxBodySize),
 	}
 	ac.addDecision(d)
-	return stageOutcome{block: d}
+	if h.blockingMode() {
+		return stageOutcome{block: d}
+	}
+	slog.DebugContext(ctx, "detect-only: body over max_body_size; inspecting its first bytes and streaming the rest",
+		"protection", d.Protection, "max_body_size", h.resolved.Accept.MaxBodySize)
+	return stageOutcome{}
 }
 
 // runProtocolChecks runs the native protocol-hardening checks (path
@@ -292,7 +312,10 @@ func (h *Handler) runBase64Decoding(ctx context.Context, w http.ResponseWriter, 
 	if h.base64Stage == nil {
 		return stageOutcome{}
 	}
-	d := h.base64Stage.Evaluate(ctx, r, body)
+	// The stage sees what Coraza sees: within max_inspect_size and, for a
+	// multipart body, without the file contents Coraza is not given.
+	view := h.crsEngine.InspectionBody(r.Header.Get("Content-Type"), body, protections.BodyCut(ctx))
+	d := h.base64Stage.Evaluate(ctx, r, view)
 	if !d.Block {
 		return stageOutcome{}
 	}

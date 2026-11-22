@@ -2,6 +2,8 @@ package protections
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -125,4 +127,28 @@ func WithInspectionArgs(ctx context.Context, ia *InspectionArgs) context.Context
 func DecodedArgsFromContext(ctx context.Context) *InspectionArgs {
 	ia, _ := ctx.Value(inspectionArgsCtxKey{}).(*InspectionArgs)
 	return ia
+}
+
+type bodyCutCtxKey struct{}
+
+// WithBodyCut marks the request body the stages are given as a prefix of the
+// real one: the body was over accept.max_body_size and is let through (detect
+// only, or request-validation-max-body-size disabled), so only its first bytes
+// were read and the rest is streamed to the upstream unread. Body parsers use
+// it to tell a body that ends early because it was cut from one that is
+// malformed.
+func WithBodyCut(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bodyCutCtxKey{}, true)
+}
+
+// BodyCut reports whether WithBodyCut marked the request body as a prefix.
+func BodyCut(ctx context.Context) bool {
+	cut, _ := ctx.Value(bodyCutCtxKey{}).(bool)
+	return cut
+}
+
+// EndOfCutBody reports whether err is a parser running out of input, which on
+// a cut body means it reached the cut, not that the body is malformed.
+func EndOfCutBody(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }

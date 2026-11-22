@@ -54,7 +54,14 @@ const (
 	maxInspectSizeLeaf       = "resource-limits-max-inspection-size"
 	php2shellPartHeadersLeaf = "php-php2shell-part-headers"
 	malformedBodyLeaf        = "http-compliance-malformed-body"
+	// malformedBodyRule is the rule behind malformedBodyLeaf (barbacana_bodyparser.go).
+	malformedBodyRule = 213003
 )
+
+// ruleRemover is the per-transaction rule switch Coraza's transaction has but
+// types.Transaction does not declare. TestTransactionRemovesRules holds the
+// assertion to account.
+type ruleRemover interface{ RemoveRuleByID(id int) }
 
 // NewEngine creates a Coraza WAF for a resolved route. It loads the embedded
 // CRS rules and removes rules corresponding to disabled sub-protections.
@@ -318,6 +325,17 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 	// (unit tests), BuildInspectionURL falls back to r.URL.String().
 	tx.ProcessURI(protections.BuildInspectionURL(ctx, r), r.Method, r.Proto)
 
+	// A body cut at max_body_size (protections.BodyCut) ends where the read
+	// stopped, so a JSON, XML or multipart parser fails at the cut and rule
+	// 213003 would call it malformed. The rule already makes that exception
+	// for Coraza's own window cut (INBOUND_DATA_ERROR); this is the same
+	// exception for the pipeline's cut.
+	if protections.BodyCut(ctx) {
+		if rr, ok := tx.(ruleRemover); ok {
+			rr.RemoveRuleByID(malformedBodyRule)
+		}
+	}
+
 	// Feed any synthetic ARGS produced by upstream stages (e.g. the
 	// base64-decoding stage). Each pair is added to the universal
 	// ARGS / ARGS_NAMES collections plus its surface-specific
@@ -387,7 +405,7 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 		// Put back what was read: Evaluate inspects; it does not consume.
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		if len(body) > 0 {
-			inspect, decisions, blockNow := e.fitToWindow(r.Header.Get("Content-Type"), body)
+			inspect, decisions, blockNow := e.fitToWindow(r.Header.Get("Content-Type"), body, protections.BodyCut(ctx))
 			oversize = decisions
 			if blockNow {
 				return EvaluationResult{Decisions: oversize}
@@ -436,7 +454,7 @@ func withOversize(oversize []protections.Decision, res EvaluationResult) Evaluat
 //
 // blockNow is true when the request should be answered without evaluating
 // anything further.
-func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, decisions []protections.Decision, blockNow bool) {
+func (e *Engine) fitToWindow(contentType string, body []byte, cut bool) (inspect []byte, decisions []protections.Decision, blockNow bool) {
 	limit := int(e.maxInspect)
 	if len(body) <= limit {
 		return body, nil, false
@@ -447,7 +465,7 @@ func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, d
 		// maxOut is limit, not limit+1: a projection that fits must satisfy the
 		// same len <= max_inspect_size as any other body, or Coraza (limit+1,
 		// triggered at >=) would cut its last byte.
-		proj, truncated, err := projectMultipart(body, boundary, limit)
+		proj, truncated, err := projectMultipart(body, boundary, limit, cut)
 		switch {
 		case err == nil && !truncated:
 			return proj, nil, false
@@ -478,6 +496,20 @@ func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, d
 		Reason:     fmt.Sprintf("request body exceeds max_inspect_size (%d bytes)", limit),
 	}
 	return inspect, append(decisions, d), !e.detectOnly
+}
+
+// InspectionBody returns the bytes of a request body that Coraza reads: the
+// body itself when it fits max_inspect_size, otherwise the multipart
+// projection (file contents dropped) or the first max_inspect_size bytes. Other
+// stages that scan body content use it so their work stays inside the same
+// window. It returns nil when the body would be answered without evaluation.
+// cut is protections.BodyCut for the request.
+func (e *Engine) InspectionBody(contentType string, body []byte, cut bool) []byte {
+	inspect, _, _ := e.fitToWindow(contentType, body, cut)
+	if limit := int(e.maxInspect); len(inspect) > limit {
+		inspect = inspect[:limit]
+	}
+	return inspect
 }
 
 // EvaluateResponse runs response-phase CRS rules (phase 3 — response

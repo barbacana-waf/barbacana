@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -576,67 +577,157 @@ func TestIntegration_ChunkedBodyWithinLimitPasses(t *testing.T) {
 	}
 }
 
-// TestIntegration_OversizedChunkedBodyAlwaysRejected extends
-// TestIntegration_OversizedChunkedBody413 to the configurations that would
-// otherwise let a request through: detect-only, and
-// request-validation-max-body-size disabled. The body was only read up to
-// the cap, so letting it through would mean buffering an unbounded body or
-// forwarding one nothing inspected.
-func TestIntegration_OversizedChunkedBodyAlwaysRejected(t *testing.T) {
+// countingReader counts the bytes read from it, to show how much of a body the
+// pipeline consumed before calling the upstream.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// A body over max_body_size is refused only in blocking mode with
+// request-validation-max-body-size enabled (TestIntegration_OversizedChunkedBody413).
+// In detect-only, or with the leaf disabled, the request goes through: the
+// pipeline reads and inspects at most max_body_size+1 bytes and streams the
+// rest to the upstream without buffering it. detect-only records the decision;
+// the disabled leaf records nothing.
+func TestIntegration_OversizedBodyStreamedWhenAllowed(t *testing.T) {
+	const maxBody, size = 100, 5000
 	tests := []struct {
 		name       string
 		detectOnly bool
 		disable    []string
+		wantMatch  bool
 	}{
-		{name: "detect-only", detectOnly: true},
+		{name: "detect-only", detectOnly: true, wantMatch: true},
 		{name: "leaf disabled", disable: []string{request.MaxBodySize}},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			buf := captureAuditLogs(t)
-			res := testResolved("chunked-body-always-test", tt.detectOnly, tt.disable)
-			res.Accept.MaxBodySize = 100
+		for _, framing := range []string{"chunked", "declared"} {
+			t.Run(tt.name+"/"+framing, func(t *testing.T) {
+				buf := captureAuditLogs(t)
+				res := testResolved("oversized-streamed-test", tt.detectOnly, tt.disable)
+				res.Accept.MaxBodySize = maxBody
+				h := provisionHandler(t, res)
+
+				payload := strings.Repeat("x", size)
+				src := &countingReader{r: strings.NewReader(payload)}
+				r := httptest.NewRequest("POST", "http://example.com/api/data", src)
+				r.Header.Set("Host", "example.com")
+				r.Header.Set("Content-Type", "text/plain")
+				r.Header.Set("User-Agent", "Mozilla/5.0")
+				r.ContentLength = -1
+				if framing == "declared" {
+					r.ContentLength = size
+				}
+				rec := httptest.NewRecorder()
+
+				var readBeforeUpstream int64
+				var got []byte
+				upstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+					readBeforeUpstream = src.n
+					got, _ = io.ReadAll(r.Body)
+					w.WriteHeader(http.StatusOK)
+					return nil
+				})
+				h.ServeHTTP(rec, r, upstream)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+				}
+				if string(got) != payload {
+					t.Errorf("upstream got %d bytes, want the whole %d-byte body", len(got), size)
+				}
+				if readBeforeUpstream > maxBody+1 {
+					t.Errorf("pipeline read %d bytes before the upstream, want at most %d", readBeforeUpstream, maxBody+1)
+				}
+				entries := parseAuditEntries(buf)
+				matched := false
+				for _, e := range entries {
+					prots, _ := e["matched_protections"].([]any)
+					for _, p := range prots {
+						matched = matched || p == request.MaxBodySize
+					}
+				}
+				if matched != tt.wantMatch {
+					t.Errorf("audit names %s = %v, want %v (entries %v)", request.MaxBodySize, matched, tt.wantMatch, entries)
+				}
+			})
+		}
+	}
+}
+
+// A multipart upload over max_body_size with the leaf disabled is cut where the
+// read stops. That cut must not read as a malformed body (missing closing
+// boundary) to the native validator or to the projection given to Coraza.
+func TestIntegration_OversizedMultipartCutIsNotMalformed(t *testing.T) {
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	_ = mw.WriteField("title", "holiday photos")
+	fw, _ := mw.CreateFormFile("file", "photo.jpg")
+	_, _ = fw.Write(bytes.Repeat([]byte{0xff, 0xd8, 0x00, 0x10}, 64*1024))
+	_ = mw.Close()
+
+	for _, maxInspect := range []int64{128 * 1024, 1024} {
+		t.Run(fmt.Sprintf("max_inspect_size=%d", maxInspect), func(t *testing.T) {
+			res := testResolved("multipart-cut-test", false, []string{request.MaxBodySize})
+			res.Accept.MaxBodySize = 64 * 1024
+			res.Inspection.MaxInspectSize = maxInspect
+			res.Inspection.MaxMemoryBuffer = maxInspect
 			h := provisionHandler(t, res)
-			blocked := metrics.RequestsBlockedTotal.WithLabelValues(res.ID, request.MaxBodySize)
-			before := testutil.ToFloat64(blocked)
 
-			r := httptest.NewRequest("POST", "http://example.com/api/data", strings.NewReader(strings.Repeat("x", 5000)))
+			r := httptest.NewRequest("POST", "http://example.com/upload", bytes.NewReader(b.Bytes()))
 			r.Header.Set("Host", "example.com")
-			r.Header.Set("Content-Type", "text/plain")
+			r.Header.Set("Content-Type", mw.FormDataContentType())
 			r.Header.Set("User-Agent", "Mozilla/5.0")
-			r.ContentLength = -1
 			rec := httptest.NewRecorder()
-
-			reached := false
+			var got int
 			upstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-				reached = true
+				body, _ := io.ReadAll(r.Body)
+				got = len(body)
 				w.WriteHeader(http.StatusOK)
 				return nil
 			})
 			h.ServeHTTP(rec, r, upstream)
 
-			if rec.Code != http.StatusRequestEntityTooLarge {
-				t.Fatalf("expected 413, got %d: %s", rec.Code, rec.Body.String())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 			}
-			if reached {
-				t.Error("an oversized chunked body reached the upstream")
-			}
-			if got := testutil.ToFloat64(blocked); got != before+1 {
-				t.Errorf("waf_requests_blocked_total{protection=%q} = %v, want %v", request.MaxBodySize, got, before+1)
-			}
-
-			entries := parseAuditEntries(buf)
-			if len(entries) != 1 {
-				t.Fatalf("got %d audit entries, want 1", len(entries))
-			}
-			if entries[0]["action"] != "blocked" {
-				t.Errorf("action = %v, want blocked", entries[0]["action"])
-			}
-			prots, _ := entries[0]["matched_protections"].([]any)
-			if len(prots) != 1 || prots[0] != request.MaxBodySize {
-				t.Errorf("matched_protections = %v, want [%s]", prots, request.MaxBodySize)
+			if got != b.Len() {
+				t.Errorf("upstream got %d bytes, want %d", got, b.Len())
 			}
 		})
+	}
+}
+
+// The cut body does not hide an attack in the part that was read: the stages
+// still inspect it, and with the size leaf disabled in blocking mode they block.
+func TestIntegration_OversizedBodyPrefixStillInspected(t *testing.T) {
+	res := testResolved("oversized-prefix-test", false, []string{request.MaxBodySize})
+	res.Accept.MaxBodySize = 1024
+	h := provisionHandler(t, res)
+
+	body := "q=1' UNION SELECT password FROM users--&pad=" + strings.Repeat("a", 4096)
+	r := httptest.NewRequest("POST", "http://example.com/api/data", strings.NewReader(body))
+	r.Header.Set("Host", "example.com")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("User-Agent", "Mozilla/5.0")
+	rec := httptest.NewRecorder()
+	reached := false
+	upstream := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	h.ServeHTTP(rec, r, upstream)
+
+	if rec.Code != http.StatusForbidden || reached {
+		t.Errorf("SQL injection in the first bytes of an oversized body: got %d reached=%v, want 403", rec.Code, reached)
 	}
 }
 
@@ -1500,4 +1591,76 @@ func TestIntegration_MalformedMultipartBlocked(t *testing.T) {
 			t.Errorf("status = %d, want 200", got)
 		}
 	})
+}
+
+// base64 inputs for the base64 stage tests: runBase64Decoding must see what Coraza
+// sees (the multipart projection, within max_inspect_size), not the raw body.
+func base64MultipartBody(t *testing.T, fileLen int, fieldValue string) (body []byte, contentType string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("comment", fieldValue); err != nil {
+		t.Fatal(err)
+	}
+	fw, err := mw.CreateFormFile("upload", "payload.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.Write([]byte(strings.Repeat("c2VsZWN0IDEgZnJvbSBkdWFsIHdoZXJlIDE9MQ==", fileLen/40+1)))
+	mw.Close()
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func runBase64Stage(t *testing.T, h *Handler, body []byte, contentType string) *protections.InspectionArgs {
+	t.Helper()
+	ia := protections.NewInspectionArgs()
+	ctx := protections.WithInspectionArgs(context.Background(), ia)
+	r := httptest.NewRequest("POST", "http://example.com/upload", bytes.NewReader(body))
+	r.Header.Set("Content-Type", contentType)
+	out := h.runBase64Decoding(ctx, httptest.NewRecorder(), r, body, newAuditCollector())
+	if out.block.Block {
+		t.Fatalf("base64 stage blocked: %+v", out.block)
+	}
+	return ia
+}
+
+func TestIntegration_Base64SkipsMultipartFileContents(t *testing.T) {
+	h := provisionHandler(t, testResolved("b64-multipart-file", false, nil))
+	body, ct := base64MultipartBody(t, 10<<20, "hello")
+	ia := runBase64Stage(t, h, body, ct)
+	if len(ia.POST) != 0 {
+		var n int
+		for _, p := range ia.POST {
+			n += len(p.Value)
+		}
+		t.Errorf("file content produced %d synthetic args (%d bytes); want none", len(ia.POST), n)
+	}
+}
+
+// A long base64 form field is decoded whole, so a payload cannot hide behind
+// filler at the start of the value.
+func TestIntegration_Base64LongFieldRunDecodedWhole(t *testing.T) {
+	h := provisionHandler(t, testResolved("b64-multipart-field", false, nil))
+	field := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("select a from b ", 3000))) // 48 KB decoded, fits the window
+	body, ct := base64MultipartBody(t, 1024, field)
+	ia := runBase64Stage(t, h, body, ct)
+	if len(ia.POST) == 0 {
+		t.Fatal("expected the form field to be decoded")
+	}
+	if n := len(ia.POST[0].Value); n != 48000 {
+		t.Errorf("%s is %d bytes; want the whole 48000", ia.POST[0].Name, n)
+	}
+}
+
+func TestIntegration_Base64PlainBodyLimitedToInspectionWindow(t *testing.T) {
+	res := testResolved("b64-window", false, nil)
+	res.Inspection.MaxInspectSize = 1024
+	res.Inspection.MaxMemoryBuffer = 1024
+	h := provisionHandler(t, res)
+	pad := strings.Repeat(" ", 2000)
+	body := []byte(pad + base64.StdEncoding.EncodeToString([]byte("select 1 from dual where 1=1")))
+	ia := runBase64Stage(t, h, body, "text/plain")
+	if len(ia.POST) != 0 {
+		t.Errorf("base64 beyond max_inspect_size was decoded: %v", ia.POST)
+	}
 }

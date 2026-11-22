@@ -2,6 +2,7 @@ package base64decode
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
 	"github.com/barbacana-waf/barbacana/internal/protections"
@@ -20,6 +21,12 @@ const (
 // decodes across all surfaces. Hardcoded for v0.5 — see the plan
 // §2.7 for why this is not user-configurable.
 const maxDecodedValues = 50
+
+// maxDecodedValuesFloodOff is the cap when base64-decoding-flood is disabled.
+// The operator has said that many values are legitimate on the route, so the
+// stage keeps decoding well past maxDecodedValues, but the number of synthetic
+// arguments handed to CRS stays bounded. Reaching it is logged, not blocked.
+const maxDecodedValuesFloodOff = 1000
 
 // Stage is the per-route base64-decoding stage. It populates the
 // pipeline's InspectionArgs with synthetic ARGS for any base64-encoded
@@ -51,7 +58,11 @@ func (s *Stage) Evaluate(ctx context.Context, r *http.Request, body []byte) prot
 	}
 
 	floodEnabled := !protections.IsDisabled(LeafFlood, s.disabled)
-	b := newBudget(maxDecodedValues, floodEnabled)
+	limit := maxDecodedValues
+	if !floodEnabled {
+		limit = maxDecodedValuesFloodOff
+	}
+	b := newBudget(limit, floodEnabled)
 
 	if !protections.IsDisabled(LeafPath, s.disabled) {
 		path := pathToScan(ctx, r)
@@ -71,6 +82,12 @@ func (s *Stage) Evaluate(ctx context.Context, r *http.Request, body []byte) prot
 
 	if b.tripped() {
 		return protections.Block(LeafFlood, "request contains too many base64-decodable values")
+	}
+	if b.exceeded() {
+		// Flood leaf disabled: nothing blocks, so say that part of the
+		// request was not decoded instead of dropping it silently.
+		slog.WarnContext(ctx, "base64 decoding stopped at the per-request cap; the remaining values were not decoded for inspection",
+			"protection", LeafFlood, "cap", limit)
 	}
 	return protections.Allow()
 }
@@ -93,10 +110,10 @@ func rawQueryToScan(ctx context.Context, r *http.Request) string {
 	return r.URL.RawQuery
 }
 
-// budget tracks successful-decode count against maxDecodedValues. When
-// flood enforcement is enabled and the count exceeds the cap, the
-// budget trips and consume() returns false so per-surface scanners
-// stop walking.
+// budget tracks successful-decode count against the per-request cap. The cap
+// always bounds the work: once it is reached consume() returns false and the
+// per-surface scanners stop walking. enabled (the flood leaf) decides only
+// whether that is reported as a block.
 type budget struct {
 	max     int
 	count   int
@@ -109,10 +126,10 @@ func newBudget(max int, enabled bool) *budget {
 }
 
 // consume records one successful decode and returns true if the caller
-// may emit it. When the budget is exhausted (flood enabled and count
-// would exceed max), consume returns false and trips the budget.
+// may emit it. When the budget is exhausted (count would exceed max),
+// consume returns false and trips the budget.
 func (b *budget) consume() bool {
-	if b.enabled && b.count >= b.max {
+	if b.count >= b.max {
 		b.trip = true
 		return false
 	}
@@ -126,5 +143,6 @@ func (b *budget) consume() bool {
 func (b *budget) exceeded() bool { return b.trip }
 
 // tripped reports whether the budget tripped during this evaluation —
-// the signal the stage uses to emit the flood decision.
-func (b *budget) tripped() bool { return b.trip }
+// the signal the stage uses to emit the flood decision, which only applies
+// while the flood leaf is enabled.
+func (b *budget) tripped() bool { return b.trip && b.enabled }

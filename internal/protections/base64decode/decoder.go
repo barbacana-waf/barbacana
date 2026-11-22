@@ -45,6 +45,11 @@ var encodings = []*base64.Encoding{
 // encodings in priority order. It returns the decoded string and true
 // on the first encoding that produces valid UTF-8 with at least
 // printableThreshold printable runes; otherwise it returns "", false.
+//
+// The whole value is decoded, whatever its length. Decoding only a prefix
+// would let a payload hide behind filler, and the output is bounded anyway:
+// it is three quarters of an input that already fits the URL limits or the
+// body inspection window.
 func TryDecode(v string) (string, bool) {
 	if len(v) < minLen {
 		return "", false

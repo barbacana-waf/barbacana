@@ -252,3 +252,18 @@ func TestDisabledRuleIDsRubyDataLeakage(t *testing.T) {
 // SubProtectionCategory remains useful only against the legacy two-level
 // catalog while the legacy bridge survives. Phase 4 deletes both the
 // function and this test.
+
+// Evaluate switches rule 213003 off for a cut body through a method Coraza's
+// transaction has but its public interface does not declare. If an upgrade
+// drops it, cut JSON bodies would be blocked as malformed: fail here instead.
+func TestTransactionRemovesRules(t *testing.T) {
+	e, err := NewEngine(testRoute())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := e.waf.NewTransaction()
+	defer func() { _ = tx.Close() }()
+	if _, ok := tx.(ruleRemover); !ok {
+		t.Fatalf("%T has no RemoveRuleByID", tx)
+	}
+}

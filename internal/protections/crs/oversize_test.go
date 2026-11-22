@@ -214,12 +214,12 @@ func TestMultipartProjectionAtExactlyTheLimitFits(t *testing.T) {
 	// sizing the one non-file field: its value is copied into the projection
 	// byte for byte.
 	withProjection := func(n int) []byte {
-		base, _, err := projectMultipart(rawMultipart([]rawPart{fieldPart("t", ""), bigFile("f", 1<<20)}), shapeBoundary, 1<<30)
+		base, _, err := projectMultipart(rawMultipart([]rawPart{fieldPart("t", ""), bigFile("f", 1<<20)}), shapeBoundary, 1<<30, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body := rawMultipart([]rawPart{fieldPart("t", strings.Repeat("a", n-len(base))), bigFile("f", 1<<20)})
-		if proj, _, _ := projectMultipart(body, shapeBoundary, 1<<30); len(proj) != n {
+		if proj, _, _ := projectMultipart(body, shapeBoundary, 1<<30, false); len(proj) != n {
 			t.Fatalf("projection is %d bytes, want %d", len(proj), n)
 		}
 		return body

@@ -103,6 +103,13 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		server["read_header_timeout"] = c.Global.Protocol.SlowRequestHeaderTimeout
 	}
 
+	// Slow request bodies: Caddy already cuts a body that stalls for its
+	// read_idle_timeout (1m by default); read_min_rate also cuts one whose
+	// average rate since the start of the read is below this. 0 disables it.
+	if v := c.Global.Protocol.SlowRequestMinRateBPS; v != nil && *v > 0 {
+		server["read_min_rate"] = *v
+	}
+
 	// HTTP/2 hardening.
 	if c.Global.Protocol.HTTP2MaxConcurrentStreams != nil ||
 		c.Global.Protocol.HTTP2MaxDecodedHeaderBytes != nil {

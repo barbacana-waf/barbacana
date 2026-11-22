@@ -184,24 +184,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		{name: "crs", run: h.runCRS, needsBody: true},
 	}
 	var body []byte
+	// bodyRest is the unread remainder of a body over max_body_size that is
+	// let through; it follows body to the upstream.
+	var bodyRest io.Reader
 	bodyBuffered := false
 	for _, s := range stages {
 		if s.needsBody && !bodyBuffered {
-			var oversized bool
 			var err error
-			body, oversized, err = h.readBody(ctx, r)
+			body, bodyRest, err = h.readBody(ctx, r)
 			bodyBuffered = true
 			if err != nil {
 				h.runStage(ctx, w, r, reqID, ac, nil, stage{name: "request-validation", run: h.runBodyUnreadable})
 				return nil
 			}
-			// Catches the chunked / undeclared-Content-Length case that
-			// runRequestValidation's own check (ContentLength > 0 gated)
-			// cannot see, since it runs before the body is read. The body
-			// was only read up to the cap, so it can be neither inspected
-			// nor forwarded whole: it is always refused.
-			if oversized {
-				h.runStage(ctx, w, r, reqID, ac, body, stage{name: "body-size-guard", run: h.runBodySizeGuard})
+			// A body over the cap, declared or chunked: refused in blocking
+			// mode; otherwise the stages inspect the part that was read.
+			if bodyRest != nil {
+				if h.runStage(ctx, w, r, reqID, ac, body, stage{name: "body-size-guard", run: h.runBodySizeGuard}) {
+					return nil
+				}
+				ctx = protections.WithBodyCut(ctx)
+				r = r.WithContext(ctx)
+			}
+			if h.runStage(ctx, w, r, reqID, ac, body, stage{name: "request-validation", run: h.runUndeclaredBody}) {
 				return nil
 			}
 		}
@@ -226,8 +231,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "allowed").Inc()
 	}
 
-	// Restore body for the reverse proxy.
-	if len(body) > 0 {
+	// Restore body for the reverse proxy, followed by whatever was not read.
+	switch {
+	case bodyRest != nil:
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), bodyRest))
+	case len(body) > 0:
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 

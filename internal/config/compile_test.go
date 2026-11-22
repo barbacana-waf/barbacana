@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -315,4 +316,43 @@ func extractRoutes(t *testing.T, cfg map[string]any) []map[string]any {
 		result[i] = r.(map[string]any)
 	}
 	return result
+}
+
+func compiledProxyServer(t *testing.T, yamlCfg string) map[string]any {
+	t.Helper()
+	c := loadYAML(t, yamlCfg)
+	raw, err := Compile(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["proxy"].(map[string]any)
+}
+
+// `slow_request_min_rate_bps` is compiled to the server's read_min_rate.
+func TestCompileReadMinRate(t *testing.T) {
+	const base = "version: v1beta1\nroutes:\n  - upstream: http://app:8000\n"
+	const proto = "global:\n  protocol:\n    slow_request_min_rate_bps: "
+	if got := compiledProxyServer(t, base)["read_min_rate"]; got != float64(1024) {
+		t.Errorf("default read_min_rate = %v, want 1024", got)
+	}
+	if got := compiledProxyServer(t, base+proto+"4096\n")["read_min_rate"]; got != float64(4096) {
+		t.Errorf("override read_min_rate = %v, want 4096", got)
+	}
+	if got, ok := compiledProxyServer(t, base+proto+"0\n")["read_min_rate"]; ok {
+		t.Errorf("read_min_rate = %v with 0, want the field omitted", got)
+	}
+	if _, ok := compiledProxyServer(t, base)["read_timeout"]; ok {
+		t.Error("read_timeout must not be emitted")
+	}
+}
+
+func TestValidateSlowRequestMinRate(t *testing.T) {
+	_, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: http://app:8000\nglobal:\n  protocol:\n    slow_request_min_rate_bps: -1\n")
+	if err == nil || !strings.Contains(err.Error(), "slow_request_min_rate_bps") {
+		t.Errorf("negative rate should be rejected naming the key, got: %v", err)
+	}
 }

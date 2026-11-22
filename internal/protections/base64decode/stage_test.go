@@ -192,3 +192,52 @@ func TestStageFloodLeafDisabledDoesNotBlock(t *testing.T) {
 		t.Errorf("flood leaf disabled but stage blocked: %+v", d)
 	}
 }
+
+// A long base64 run is decoded whole: a payload placed after filler must not
+// fall outside what CRS is given.
+func TestStageDecodesLongRunWhole(t *testing.T) {
+	ctx, ia := stageCtx()
+	plain := strings.Repeat("filler text ", 4096) + sqli // about 48 KiB of filler first
+	run := base64.StdEncoding.EncodeToString([]byte(plain))
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Set("Content-Type", "text/plain")
+	st := New(map[string]bool{})
+	if d := st.Evaluate(ctx, r, []byte("field="+run)); d.Block {
+		t.Fatalf("unexpected block: %+v", d)
+	}
+	if len(ia.POST) != 1 {
+		t.Fatalf("ia.POST has %d entries; want 1", len(ia.POST))
+	}
+	if !strings.HasSuffix(ia.POST[0].Value, sqli) {
+		t.Errorf("decoded value (%d bytes) does not end with the payload", len(ia.POST[0].Value))
+	}
+}
+
+// With the flood leaf disabled the stage keeps decoding past the flood
+// threshold, so a payload after many benign values is still decoded, and a
+// higher cap still bounds the work without blocking.
+func TestStageFloodLeafDisabledDecodesPastThreshold(t *testing.T) {
+	benign := base64.StdEncoding.EncodeToString([]byte("hello world"))
+	enc := base64.StdEncoding.EncodeToString([]byte(sqli))
+	st := New(map[string]bool{LeafFlood: true})
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Set("Content-Type", "text/plain")
+
+	ctx, ia := stageCtx()
+	body := strings.Repeat(benign+"&", maxDecodedValues) + enc
+	if d := st.Evaluate(ctx, r, []byte(body)); d.Block {
+		t.Fatalf("flood leaf disabled but stage blocked: %+v", d)
+	}
+	if n := len(ia.POST); n != maxDecodedValues+1 || ia.POST[n-1].Value != sqli {
+		t.Errorf("ia.POST has %d entries; want %d with the payload last", n, maxDecodedValues+1)
+	}
+
+	ctx, ia = stageCtx()
+	body = strings.Repeat(enc+"&", maxDecodedValuesFloodOff+10)
+	if d := st.Evaluate(ctx, r, []byte(body)); d.Block {
+		t.Fatalf("flood leaf disabled but stage blocked: %+v", d)
+	}
+	if len(ia.POST) != maxDecodedValuesFloodOff {
+		t.Errorf("ia.POST has %d entries; want exactly %d", len(ia.POST), maxDecodedValuesFloodOff)
+	}
+}

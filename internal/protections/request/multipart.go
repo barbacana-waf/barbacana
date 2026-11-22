@@ -60,12 +60,16 @@ func (mv *MultipartValidator) Validate(ctx context.Context, r *http.Request) pro
 
 	reader := multipart.NewReader(r.Body, boundary)
 	disabled := mv.cfg.Disable
+	cut := protections.BodyCut(ctx)
 	fileCount := 0
 
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
 			break
+		}
+		if err != nil && cut && protections.EndOfCutBody(err) {
+			break // The body was cut at max_body_size: its end is not checked.
 		}
 		if err != nil {
 			// Parts after the broken one would never be inspected, while a
