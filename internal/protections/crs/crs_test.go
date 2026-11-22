@@ -18,6 +18,7 @@ func testRoute() config.Resolved {
 		Inspection: config.ResolvedInspection{
 			EvaluationTimeout:       5 * time.Second,
 			MaxInspectSize:          128 * 1024,
+			MaxResponseInspectSize:  32 * 1024,
 			MaxMemoryBuffer:         128 * 1024,
 			DecompressionRatioLimit: 100,
 			JSONDepth:               20,

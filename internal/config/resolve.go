@@ -226,6 +226,9 @@ func mergeInspection(route *InspectionCfg, global *InspectionCfg) InspectionCfg 
 	if route.MaxInspectSize != "" {
 		out.MaxInspectSize = route.MaxInspectSize
 	}
+	if route.MaxResponseInspectSize != "" {
+		out.MaxResponseInspectSize = route.MaxResponseInspectSize
+	}
 	if route.MaxMemoryBuffer != "" {
 		out.MaxMemoryBuffer = route.MaxMemoryBuffer
 	}
@@ -317,6 +320,10 @@ func resolveInspection(ins InspectionCfg) (ResolvedInspection, error) {
 	ri.MaxInspectSize, err = parseByteSize(ins.MaxInspectSize)
 	if err != nil {
 		return ri, fmt.Errorf("inspection.max_inspect_size: %w", err)
+	}
+	ri.MaxResponseInspectSize, err = parseByteSize(ins.MaxResponseInspectSize)
+	if err != nil {
+		return ri, fmt.Errorf("inspection.max_response_inspect_size: %w", err)
 	}
 	ri.MaxMemoryBuffer, err = parseByteSize(ins.MaxMemoryBuffer)
 	if err != nil {

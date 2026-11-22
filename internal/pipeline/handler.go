@@ -12,6 +12,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/barbacana-waf/barbacana/internal/audit"
 	"github.com/barbacana-waf/barbacana/internal/config"
@@ -215,22 +216,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
-	// Detect-only summary: emit one audit entry if any stage matched.
-	// Detect-mode matches do not bump RequestsBlockedTotal (nothing was
-	// blocked); each matched protection bumps DetectedThreatsTotal — the
-	// same counter the runner bumps in blocking mode — so per-protection
-	// threat counts are mode-independent.
-	if ac.hasMatches() {
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "detected").Inc()
-		for _, p := range ac.protections {
-			metrics.DetectedThreatsTotal.WithLabelValues(h.resolved.ID, p).Inc()
-		}
-		recordDetectedOnSpan(reqSpan, ac.protections)
-		h.emitAudit(ctx, r, reqID, ac, "detected", http.StatusOK)
-	} else {
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "allowed").Inc()
-	}
-
 	// Restore body for the reverse proxy, followed by whatever was not read.
 	switch {
 	case bodyRest != nil:
@@ -239,7 +224,57 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 
-	return h.runResponsePhase(ctx, w, r, reqID, ac, next, &upstreamElapsed)
+	// Deferred: the reverse proxy aborts the handler with a panic when the
+	// client goes away mid-response, and the request must still be counted
+	// and audited.
+	var ro responseOutcome
+	defer func() { h.finalize(ctx, r, reqID, ac, reqSpan, ro) }()
+	return h.runResponsePhase(ctx, w, r, reqID, ac, next, &upstreamElapsed, &ro)
+}
+
+// responseOutcome is what the response phase tells finalize: whether it
+// replaced the response with a block, and the status the client saw.
+type responseOutcome struct {
+	blocked    bool
+	protection string
+	status     int
+}
+
+// finalize is the one place a request that reached the response phase is
+// accounted for: one waf_requests_total increment, the per-protection
+// counters and one audit entry, whatever the request and response phases
+// found. Requests refused before the upstream hop are accounted for by
+// runStage, which also runs exactly once.
+func (h *Handler) finalize(ctx context.Context, r *http.Request, reqID string, ac *auditCollector, reqSpan trace.Span, ro responseOutcome) {
+	route := h.resolved.ID
+	switch {
+	case ro.blocked:
+		metrics.RequestsTotal.WithLabelValues(route, "blocked").Inc()
+		metrics.RequestsBlockedTotal.WithLabelValues(route, ro.protection).Inc()
+	case ac.hasMatches():
+		// Detect-mode matches do not bump RequestsBlockedTotal (nothing
+		// was blocked).
+		metrics.RequestsTotal.WithLabelValues(route, "detected").Inc()
+		recordDetectedOnSpan(reqSpan, ac.protections)
+	default:
+		metrics.RequestsTotal.WithLabelValues(route, "allowed").Inc()
+		return
+	}
+	// Each matched protection bumps DetectedThreatsTotal, the same counter
+	// the runner bumps for an early block, so per-protection threat counts
+	// are mode-independent.
+	for _, p := range ac.protections {
+		metrics.DetectedThreatsTotal.WithLabelValues(route, p).Inc()
+	}
+	if ro.blocked {
+		h.emitAudit(ctx, r, reqID, ac, "blocked", ro.status)
+		return
+	}
+	status := ro.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	h.emitAudit(ctx, r, reqID, ac, "detected", status)
 }
 
 // auditCollector accumulates matched protections, rule IDs, and CWEs across

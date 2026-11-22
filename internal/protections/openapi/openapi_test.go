@@ -229,3 +229,23 @@ func TestSecuredSpecWithServers(t *testing.T) {
 		t.Errorf("invalid body must still block as body mismatch, got %+v", d)
 	}
 }
+
+// The validator reports its finding in every mode; the pipeline decides
+// whether it blocks.
+func TestValidateReportsFindingInDetectOnlyAndNonStrict(t *testing.T) {
+	cfg := testCfg()
+	cfg.Mode = config.ModeDetect
+	strict := false
+	cfg.OpenAPI.Strict = &strict
+	v, err := NewValidator("testdata/specs/petstore.yaml", cfg)
+	if err != nil {
+		t.Fatalf("NewValidator: %v", err)
+	}
+	d := v.Validate(context.Background(), httptest.NewRequest("GET", "/unknown", nil))
+	if !d.Block || d.Protection != OpenAPIPath {
+		t.Errorf("finding must be returned, got %+v", d)
+	}
+	if v.Strict() {
+		t.Error("Strict() = true, want false")
+	}
+}

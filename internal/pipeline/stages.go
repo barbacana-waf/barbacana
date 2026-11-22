@@ -295,7 +295,9 @@ func (h *Handler) runOpenAPI(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	ac.addDecision(d)
 	metrics.OpenAPIValidationTotal.WithLabelValues(h.resolved.ID, "fail").Inc()
-	if h.blockingMode() {
+	// The validator reports every finding; the mode and the route's
+	// `strict` setting decide whether it blocks.
+	if h.blockingMode() && h.openAPIVal.Strict() {
 		return stageOutcome{block: d}
 	}
 	slog.DebugContext(ctx, "detect-only: openapi", "protection", d.Protection, "reason", d.Reason)
@@ -459,16 +461,24 @@ func classifyUpstreamError(err error) string {
 // captured response or replaces it with a block.
 //
 // It is the post-pipeline counterpart to the request stages above:
-// it owns the response-phase audit, metrics, and block emission so
-// ServeHTTP reads as the pipeline table plus this single tail step.
-func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, next caddyhttp.Handler, upstreamElapsed *time.Duration) error {
+// it owns response-phase evaluation and block emission, and reports the
+// outcome through ro; ServeHTTP's finalize does the request accounting.
+func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, next caddyhttp.Handler, upstreamElapsed *time.Duration, ro *responseOutcome) error {
 	rw := &responseModifier{
 		ResponseWriter: w,
 		handler:        h,
 		request:        r,
 		wroteHeader:    false,
-		buf:            &bytes.Buffer{},
-		bufLimit:       int(h.resolved.Inspection.MaxInspectSize),
+		bufLimit:       int(h.resolved.Inspection.MaxResponseInspectSize),
+	}
+	// Hold the response for inspection only if a response-phase leaf is on.
+	if h.crsEngine.InspectsResponses() {
+		rw.buf = &bytes.Buffer{}
+		rw.onOverflow = func() bool { return h.inspectResponse(ctx, w, r, reqID, ac, rw, ro) }
+		// Ask the upstream only for an encoding the response phase can
+		// read back. On routes that do not inspect responses the client's
+		// Accept-Encoding is forwarded unchanged.
+		restrictAcceptEncoding(r.Header)
 	}
 	upstreamStart := time.Now()
 	upstreamCtx, upstreamSpan := startUpstreamSpan(r.Context(), upstreamSpanAttrs(r, h.resolved.Upstream)...)
@@ -499,15 +509,47 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 	if !rw.wroteHeader {
 		return nil
 	}
-
-	status, headers, respBody, ok := rw.bufferedResponse()
-	if !ok {
-		// Response overflowed the inspection cap and was streamed
-		// directly. Skip response-phase WAF.
-		return nil
+	if !ro.blocked {
+		ro.status = rw.lastStatus
 	}
 
-	res := h.crsEngine.EvaluateResponse(ctx, r, status, headers, respBody)
+	if rw.buf == nil || rw.blocked || rw.overflowFlushed {
+		// Passed through, blocked on overflow, or already evaluated.
+		return nil
+	}
+	if h.inspectResponse(ctx, w, r, reqID, ac, rw, ro) {
+		return nil
+	}
+	rw.flushBuffered()
+	return nil
+}
+
+// inspectResponse evaluates the buffered response (status and headers
+// always; the body unless it has an encoding other than gzip) and, when a
+// blocking decision results, replaces it with the WAF block. It reports
+// whether the response was replaced.
+func (h *Handler) inspectResponse(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, rw *responseModifier, ro *responseOutcome) bool {
+	var body []byte
+	hdr := rw.bufHeader
+	switch {
+	case rw.encoded:
+		metrics.ResponseInspectionSkippedTotal.WithLabelValues(h.resolved.ID, "encoded").Inc()
+	case rw.gzipped:
+		// Evaluate the decompressed bytes; the client still receives the
+		// upstream's compressed body.
+		if body = gunzipWindow(rw.buf.Bytes(), rw.bufLimit); body == nil {
+			metrics.ResponseInspectionSkippedTotal.WithLabelValues(h.resolved.ID, "encoded").Inc()
+		} else {
+			// The rules are given plain bytes, so describe them as such:
+			// they leave the body alone when it is declared compressed.
+			hdr = hdr.Clone()
+			hdr.Del("Content-Encoding")
+			hdr.Del("Content-Length")
+		}
+	default:
+		body = rw.buf.Bytes()
+	}
+	res := h.crsEngine.EvaluateResponse(ctx, r, rw.bufStatus, hdr, body)
 	for _, d := range res.Decisions {
 		if !d.Block {
 			if d.Protection != "" {
@@ -522,12 +564,7 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 		}
 		// Blocking: replace the buffered response with the WAF block.
 		code := protections.StatusFor(d.Protection)
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "blocked").Inc()
-		metrics.RequestsBlockedTotal.WithLabelValues(h.resolved.ID, d.Protection).Inc()
-		for _, p := range ac.protections {
-			metrics.DetectedThreatsTotal.WithLabelValues(h.resolved.ID, p).Inc()
-		}
-		h.emitAudit(ctx, r, reqID, ac, "blocked", code)
+		*ro = responseOutcome{blocked: true, protection: d.Protection, status: code}
 		// Discard the buffered upstream response and reset the
 		// outbound header map. Without the reset the upstream's
 		// Content-Length / Content-Type carry over and corrupt the
@@ -540,9 +577,7 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 			delete(hdrs, k)
 		}
 		h.writeBlock(w, reqID, code)
-		return nil
+		return true
 	}
-
-	rw.flushBuffered()
-	return nil
+	return false
 }

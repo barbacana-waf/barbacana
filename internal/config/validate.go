@@ -294,6 +294,14 @@ func validateInspection(ins *InspectionCfg, prefix string, errs *[]string) {
 			add("max_inspect_size must be > 0 and <= 10MB")
 		}
 	}
+	if ins.MaxResponseInspectSize != "" {
+		v, err := parseByteSize(ins.MaxResponseInspectSize)
+		if err != nil {
+			add(fmt.Sprintf("max_response_inspect_size: %v", err))
+		} else if v <= 0 || v > 10*1024*1024 {
+			add("max_response_inspect_size must be > 0 and <= 10MB")
+		}
+	}
 	if ins.MaxMemoryBuffer != "" {
 		v, err := parseByteSize(ins.MaxMemoryBuffer)
 		if err != nil {

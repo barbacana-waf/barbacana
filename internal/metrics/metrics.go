@@ -95,6 +95,12 @@ var (
 	// uninspected.
 	BodyInspectionSkippedTotal *prometheus.CounterVec
 
+	// ResponseInspectionSkippedTotal counts responses (or parts of them) the
+	// response phase did not inspect, by reason: overflow (the body passed
+	// max_response_inspect_size), encoded (Content-Encoding other than identity;
+	// status and headers only) or not_inspectable (Content-Type not inspected).
+	ResponseInspectionSkippedTotal *prometheus.CounterVec
+
 	// DecompressionRejectedTotal counts requests rejected for decompression ratio.
 	DecompressionRejectedTotal *prometheus.CounterVec
 
@@ -188,6 +194,11 @@ func Init() {
 			Name: "waf_body_inspection_skipped_total",
 			Help: "Requests rejected with 400 because the body could not be read.",
 		}, []string{"route"})
+
+		ResponseInspectionSkippedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+			Name: "waf_response_inspection_skipped_total",
+			Help: "Responses not fully inspected, by reason (overflow, encoded, not_inspectable).",
+		}, []string{"route", "reason"})
 
 		DecompressionRejectedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "waf_decompression_rejected_total",

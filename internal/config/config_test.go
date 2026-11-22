@@ -799,3 +799,48 @@ func TestValidateRejectsUnknownMethod(t *testing.T) {
 	}
 }
 
+// The response window is its own setting: 32KB by default, overridable per
+// route, independent of max_inspect_size.
+func TestResponseInspectSizeDefaultAndOverride(t *testing.T) {
+	c := loadYAML(t, `
+version: v1beta1
+global:
+  inspection:
+    max_inspect_size: 256KB
+routes:
+  - id: default
+    match:
+      paths: ["/a/*"]
+    upstream: http://app:8000
+  - id: wide
+    match:
+      paths: ["/b/*"]
+    upstream: http://app:8000
+    inspection:
+      max_response_inspect_size: 1MB
+`)
+	routes, err := Resolve(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"default": 32 * 1024, "wide": 1024 * 1024}
+	for _, r := range routes {
+		if w, ok := want[r.ID]; ok {
+			if r.Inspection.MaxResponseInspectSize != w {
+				t.Errorf("%s: max_response_inspect_size = %d, want %d", r.ID, r.Inspection.MaxResponseInspectSize, w)
+			}
+			if r.Inspection.MaxInspectSize != 256*1024 {
+				t.Errorf("%s: max_inspect_size = %d, want %d", r.ID, r.Inspection.MaxInspectSize, 256*1024)
+			}
+		}
+	}
+}
+
+func TestValidateRejectsBadResponseInspectSize(t *testing.T) {
+	for _, v := range []string{"0", "11MB", "lots"} {
+		_, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: http://app:8000\nglobal:\n  inspection:\n    max_response_inspect_size: " + v + "\n")
+		if err == nil || !strings.Contains(err.Error(), "max_response_inspect_size") {
+			t.Errorf("%s: want a max_response_inspect_size error, got %v", v, err)
+		}
+	}
+}

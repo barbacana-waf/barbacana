@@ -2,7 +2,11 @@ package pipeline
 
 import (
 	"bytes"
+	"compress/gzip"
+	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +66,47 @@ func TestFlushBufferedWithCapturedStatus(t *testing.T) {
 	}
 	if rm.buf != nil {
 		t.Errorf("rm.buf = %v, want nil after flushBuffered", rm.buf)
+	}
+}
+
+func TestRestrictAcceptEncoding(t *testing.T) {
+	cases := map[string]string{
+		"gzip, deflate, br, zstd": "gzip",
+		"br;q=1.0, GZIP;q=0.8":    "gzip",
+		"*":                       "gzip",
+		"br, zstd":                "",
+		"gzip;q=0, br":            "",
+		"gzip; q=0.000":           "",
+		"identity":                "",
+	}
+	for in, want := range cases {
+		h := http.Header{"Accept-Encoding": {in}}
+		restrictAcceptEncoding(h)
+		if got := h.Get("Accept-Encoding"); got != want {
+			t.Errorf("Accept-Encoding %q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestGunzipWindow(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	// Text that does not compress to a handful of bytes, so that half of the
+	// stream still holds whole blocks.
+	var plain strings.Builder
+	for i := 0; plain.Len() < 64<<10; i++ {
+		plain.WriteString(strconv.Itoa(i * 7919))
+	}
+	_, _ = zw.Write([]byte(plain.String()))
+	_ = zw.Close()
+	if got := gunzipWindow(buf.Bytes(), 100); len(got) != 100 {
+		t.Errorf("window of 100: got %d bytes", len(got))
+	}
+	// A cut-off stream still yields the bytes before the cut.
+	if got := gunzipWindow(buf.Bytes()[:buf.Len()/2], 1<<20); len(got) == 0 {
+		t.Error("truncated stream produced nothing")
+	}
+	if got := gunzipWindow([]byte("not gzip"), 100); got != nil {
+		t.Errorf("non-gzip input: got %q, want nil", got)
 	}
 }

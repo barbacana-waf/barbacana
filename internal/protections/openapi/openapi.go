@@ -28,13 +28,16 @@ const (
 
 // Validator validates requests against an OpenAPI spec.
 type Validator struct {
-	router     routers.Router
-	disabled   map[string]bool
-	strict     bool
-	detectOnly bool
-	routeID    string
-	shadowLog  bool
+	router    routers.Router
+	disabled  map[string]bool
+	strict    bool
+	routeID   string
+	shadowLog bool
 }
+
+// Strict reports whether a finding should block. The validator always
+// returns its finding; the pipeline combines this with the route mode.
+func (v *Validator) Strict() bool { return v.strict }
 
 // NewValidator loads an OpenAPI spec and creates a validator.
 func NewValidator(specPath string, routeCfg config.Resolved) (*Validator, error) {
@@ -80,12 +83,11 @@ func NewValidator(specPath string, routeCfg config.Resolved) (*Validator, error)
 	}
 
 	return &Validator{
-		router:     router,
-		disabled:   disabled,
-		strict:     strict,
-		detectOnly: routeCfg.Mode == config.ModeDetect || !strict,
-		routeID:    routeCfg.ID,
-		shadowLog:  routeCfg.ShadowAPILogging,
+		router:    router,
+		disabled:  disabled,
+		strict:    strict,
+		routeID:   routeCfg.ID,
+		shadowLog: routeCfg.ShadowAPILogging,
 	}, nil
 }
 
@@ -123,9 +125,6 @@ func (v *Validator) Validate(ctx context.Context, r *http.Request) protections.D
 		if !found[leaf] || protections.IsDisabled(leaf, v.disabled) {
 			continue
 		}
-		if v.detectOnly {
-			return protections.Allow()
-		}
 		return protections.Decision{
 			Block:      true,
 			Protection: leaf,
@@ -152,9 +151,6 @@ func (v *Validator) routeError(ctx context.Context, r *http.Request, err error) 
 			"path", r.URL.Path,
 			"method", r.Method,
 		)
-	}
-	if v.detectOnly {
-		return protections.Allow()
 	}
 	return protections.Decision{Block: true, Protection: leaf, Reason: reason}
 }

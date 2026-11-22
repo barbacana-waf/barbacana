@@ -180,6 +180,7 @@ global:
   inspection:
     evaluation_timeout: 50ms         # context deadline for rule evaluation
     max_inspect_size: 128KB          # bytes of non-file body evaluated by rules
+    max_response_inspect_size: 32KB  # bytes of each response body evaluated by rules
     max_memory_buffer: 128KB         # spool to disk above this
     decompression_ratio_limit: 100   # reject if uncompressed/compressed > ratio
     json_depth: 20                   # max nesting depth for JSON bodies
@@ -244,6 +245,7 @@ type Global struct {
 | `global.accept.require_host_header` | bool | `true` | — |
 | `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms` |
 | `global.inspection.max_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB` |
+| `global.inspection.max_response_inspect_size` | byte size | `32KB` | `> 0`, `<= 10MB`. How much of each response body the response-phase rules (data leakage, web shells) evaluate, on routes where one of them is enabled. Separate from `max_inspect_size` because it is paid on every response served: rule evaluation costs roughly 0.4ms of CPU per KB, so the default adds about 12ms to a response of 32KB or more (measured on a 1MB HTML page: 0.9ms → 12ms with one connection), and 128KB would add about 45ms. Bytes past the window are released uninspected (`waf_response_inspection_skipped_total{reason="overflow"}`): a leak further into the body is not caught. Raise it on routes whose error pages or data dumps are larger; disable the response leaves on routes that never need them |
 | `global.inspection.max_memory_buffer` | byte size | `128KB` | `> 0`, `<= 10MB` |
 | `global.inspection.decompression_ratio_limit` | int | `100` | `>= 1` |
 | `global.inspection.json_depth` | int | `20` | `>= 1`, `<= 1000` |

@@ -169,6 +169,7 @@ type AcceptCfg struct {
 type InspectionCfg struct {
 	EvaluationTimeout       string `yaml:"evaluation_timeout"`
 	MaxInspectSize          string `yaml:"max_inspect_size"`
+	MaxResponseInspectSize  string `yaml:"max_response_inspect_size"`
 	MaxMemoryBuffer         string `yaml:"max_memory_buffer"`
 	DecompressionRatioLimit *int   `yaml:"decompression_ratio_limit"`
 	JSONDepth               *int   `yaml:"json_depth"`
@@ -295,6 +296,7 @@ type ResolvedAccept struct {
 type ResolvedInspection struct {
 	EvaluationTimeout       time.Duration
 	MaxInspectSize          int64
+	MaxResponseInspectSize  int64
 	MaxMemoryBuffer         int64
 	DecompressionRatioLimit int
 	JSONDepth               int

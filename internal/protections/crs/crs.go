@@ -47,6 +47,10 @@ type Engine struct {
 	// maxInspect is inspection.max_inspect_size. A request body longer than
 	// this does not fit the inspection window; see fitToWindow.
 	maxInspect int64
+
+	// inspectsResponses is true when at least one response-phase leaf is
+	// enabled for the route; see InspectsResponses.
+	inspectsResponses bool
 }
 
 // Canonical names the engine raises itself, outside any CRS rule.
@@ -91,11 +95,8 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 		WithRequestBodyLimit(int(route.Inspection.MaxInspectSize) + 1).
 		WithRequestBodyInMemoryLimit(int(route.Inspection.MaxMemoryBuffer)).
 		WithResponseBodyAccess().
-		WithResponseBodyLimit(int(route.Inspection.MaxInspectSize)).
-		WithResponseBodyMimeTypes([]string{
-			"text/plain", "text/html", "text/css", "text/javascript",
-			"application/json", "application/xml", "application/javascript",
-		})
+		WithResponseBodyLimit(int(route.Inspection.MaxResponseInspectSize)).
+		WithResponseBodyMimeTypes(ResponseMimeTypes)
 
 	// Load crs-setup.conf from embedded FS as a string directive.
 	setupData, err := FS.ReadFile("crs-setup.conf")
@@ -233,6 +234,9 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 	// disabled. Either way it should inspect what fits and stop there; its
 	// default, Reject, would surface as an anonymous block.
 	cfg = cfg.WithDirectives("SecRequestBodyLimitAction ProcessPartial")
+	// Likewise for responses: the pipeline hands Coraza at most the window,
+	// and a body of exactly the limit must not be rejected as over it.
+	cfg = cfg.WithDirectives("SecResponseBodyLimitAction ProcessPartial")
 
 	// Set engine mode.
 	detectOnly := route.Mode == config.ModeDetect
@@ -250,13 +254,22 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 	// Count loaded rules for observability.
 	metrics.CRSRulesLoadedTotal.Set(float64(len(ruleFiles)))
 
+	inspectsResponses := false
+	for _, leaf := range ResponseLeaves() {
+		if !route.Disable[leaf] {
+			inspectsResponses = true
+			break
+		}
+	}
+
 	return &Engine{
-		waf:        waf,
-		disabled:   route.Disable,
-		routeID:    route.ID,
-		detectOnly: detectOnly,
-		timeout:    route.Inspection.EvaluationTimeout,
-		maxInspect: route.Inspection.MaxInspectSize,
+		inspectsResponses: inspectsResponses,
+		waf:               waf,
+		disabled:          route.Disable,
+		routeID:           route.ID,
+		detectOnly:        detectOnly,
+		timeout:           route.Inspection.EvaluationTimeout,
+		maxInspect:        route.Inspection.MaxInspectSize,
 	}, nil
 }
 

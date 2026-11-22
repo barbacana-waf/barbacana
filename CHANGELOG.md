@@ -24,11 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A request whose decoded path contains a `..` segment (literal, percent-encoded or with backslashes) is now blocked under `local-file-access-dot-dot-paths`; before, the path was only cleaned for inspection and the traversal reached the upstream. `/a/..b/c`, `/a/.../b` and `/file..txt` are not blocked.
 
+### Added
+
+- New `inspection.max_response_inspect_size` (default `32KB`, global or per route): how much of each response body the response-phase rules evaluate. It used to be `max_inspect_size` (128KB), which made every HTML or JSON response of 128KB or more cost about 45ms of CPU once such responses stopped being released unexamined. The smaller default brings that to about 12ms; a leak past the first 32KB of a response is not caught unless the window is raised.
+
 ### Fixed
 
 - Every route now has a unique effective ID: an explicit `id`, else one generated from its first path, else its first host, else `default`. Two routes that end up with the same ID (for example `/admin/*` and `/admin*`, or two host-only routes) used to silently share one policy; they now fail to load, with a message asking for an explicit `id` on both. Configurations that relied on this no longer load.
 - Route precedence is now documented and enforced as first match in file order. A route that an earlier route shadows (for example `/*` listed before `/admin/*`) now fails to load, naming both routes; before, the earlier route silently took the traffic. A request that matches no route now gets a 404 with a JSON body instead of an empty 200.
 - In the auto-TLS modes (1 and 2) the proxy server now listens on `:443` only. It also listened on `:80`, where Caddy placed its HTTP-to-HTTPS redirects after the last host-matched route, so a plaintext request that matched a route was proxied over HTTP instead of being redirected. Caddy now serves the redirects and ACME challenges from its own `:80` server.
+- A route with every response-phase leaf disabled no longer buffers or evaluates responses, and on other routes only inspectable content types (not `text/event-stream`, downloads or images) are buffered. Event streams and other low-volume streams now reach the client as the upstream sends them; before, nothing arrived until 128 KB had accumulated or the upstream closed.
+- A response larger than the response window (`inspection.max_response_inspect_size`, see Added) is no longer released unexamined: its status, headers and first `max_response_inspect_size` bytes are evaluated before release and a blocking decision replaces it. On routes that inspect responses, the upstream is asked for gzip only (when the client accepts it) and a gzip response is decompressed for evaluation, so a client's `Accept-Encoding` no longer switches body inspection off; a response in any other encoding is evaluated on status and headers. New metric `waf_response_inspection_skipped_total{route,reason}` counts `overflow`, `encoded` and `not_inspectable` responses.
+- An OpenAPI violation in `detect_only` or with `strict: false` is now counted as `fail` in `waf_openapi_validation_total` and audited as `detected`; before, it was counted as `pass` and never audited. A request is now counted in `waf_requests_total` once, after the response phase: a response-phase block no longer adds a second `blocked` count, and a detection found only in the response in `detect_only` is now audited.
 
 ## [0.10.2] - 2026-11-15
 
