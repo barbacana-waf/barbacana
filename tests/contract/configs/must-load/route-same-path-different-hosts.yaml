@@ -1,0 +1,13 @@
+# Protects: two routes with the same path on different hosts do not shadow each other.
+version: v1beta1
+routes:
+  - id: a
+    match:
+      hosts: [a.example.com]
+      paths: ["/api/*"]
+    upstream: http://a:8000
+  - id: b
+    match:
+      hosts: [b.example.com]
+      paths: ["/api/*"]
+    upstream: http://b:8000

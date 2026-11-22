@@ -41,7 +41,11 @@ make simulate-ci
 
 `make simulate-ci` runs the same checks the CI pipeline runs on every PR (build, lint, tests, `go.mod` tidiness, etc.). It's not strictly one-to-one — CodeQL static analysis runs only on GitHub — but if `make simulate-ci` passes locally, your PR is very likely to pass CI.
 
-While you work, use `make check` instead. It is the fast loop: it checks that the tools it needs are installed (and lists every missing one), then runs formatting, `go vet`, unit and integration tests, the build, the black-box tests and the linter, and ends with a short summary. Full logs are in `.cache/verify/` and a machine-readable summary is in `.cache/verify/summary.json`. It skips the network scans and the rate-limit tests that `make simulate-ci` runs, so run `make simulate-ci` once before you open a PR. Set `VERIFY_SKIP="lint blackbox"` to skip steps.
+While you work, use `make check` instead. It is the fast loop: it checks that the tools it needs are installed (and lists every missing one), then runs formatting, `go vet`, unit and integration tests, the build, the black-box tests and the linter, and ends with a short summary. Full logs are in `.cache/verify/` and a machine-readable summary is in `.cache/verify/summary.json`. It skips the network scans and the rate-limit tests that `make simulate-ci` runs, so run `make simulate-ci` once before you open a PR. Set `VERIFY_SKIP="lint blackbox"` to skip steps. Its first step, `expectations`, lists existing test files that your branch modified or deleted compared with `VERIFY_BASE` (default `origin/master`, else `master`); it shows `REVIEW` instead of `PASS` when there are any, and never fails the run. The same list is in `.cache/verify/summary.json` as `expectations_changed`.
+
+Tests are the contract. Add test cases freely, but do not change or delete an existing expectation (an expected status, header, body or error, a config-corpus verdict, a scenario's request or config, a skipped or removed test) to make a change pass. If a change really needs one, call it out in the PR description with the reason, so a maintainer approves it explicitly.
+
+`tests/contract/` holds a corpus of frozen configs that must keep loading (or keep being rejected). `go test ./...` runs it. Add files freely; see `tests/contract/README.md`.
 
 ## Making changes
 

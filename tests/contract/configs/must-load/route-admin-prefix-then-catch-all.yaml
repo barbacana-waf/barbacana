@@ -1,0 +1,11 @@
+# Protects: /admin/* before /* is the normal specific-first order and must load.
+version: v1beta1
+routes:
+  - id: admin
+    match:
+      paths: ["/admin/*"]
+    upstream: http://admin:8000
+  - id: all
+    match:
+      paths: ["/*"]
+    upstream: http://app:8000

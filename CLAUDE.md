@@ -53,6 +53,8 @@ surfaces that must be updated in the same PR.
   `barbacana --catalog` for the rendered reference.
 - Never expose Caddy config, Caddyfile syntax, or CRS rule IDs in 
   user-facing interfaces (config, CLI output, error messages, logs).
+- Tests are the contract. You may add test cases freely. You must not change or delete an existing expectation (an expected status, header, body or error, a config-corpus verdict, a scenario's request or config, a skipped or removed test) unless a maintainer approved that specific change beforehand. If a fix seems to need one, stop, explain why, and ask. A fix that needs an expectation changed is a signal to ask, not to edit. `make check` lists such changes in its `expectations` step.
+- No temporary tracking IDs (finding numbers like `A03`, review or plan item labels) in code, comments, tests, docs or the CHANGELOG. They mean nothing to a reader a year later: say what the behaviour is and why instead.
 - Run `make check` before considering a task done; it reports missing tools itself.
 
 ## Key paths

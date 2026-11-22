@@ -1,0 +1,11 @@
+# Protects: one host, then a route listing that host plus another, is valid.
+version: v1beta1
+routes:
+  - id: one
+    match:
+      hosts: [a.example.com]
+    upstream: http://one:8000
+  - id: two
+    match:
+      hosts: [a.example.com, b.example.com]
+    upstream: http://two:8000

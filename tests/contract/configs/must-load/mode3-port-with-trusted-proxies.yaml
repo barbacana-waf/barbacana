@@ -1,0 +1,6 @@
+# Protects: mode 3 (plain port) with trusted_proxies, CIDR and single IP.
+version: v1beta1
+port: 8080
+trusted_proxies: ["10.0.0.0/8", "192.168.1.10"]
+routes:
+  - upstream: http://app:8000

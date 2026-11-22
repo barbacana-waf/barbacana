@@ -1,0 +1,11 @@
+version: v1beta1
+port: 18080
+
+global:
+  mode: blocking
+
+routes:
+  - id: api
+    match:
+      paths: ["/api/*"]
+    upstream: http://localhost:19000

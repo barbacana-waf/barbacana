@@ -1,0 +1,6 @@
+# expect-error: is not a CIDR range or an IP address
+version: v1beta1
+port: 8080
+trusted_proxies: ["not-an-ip"]
+routes:
+  - upstream: http://app:8000

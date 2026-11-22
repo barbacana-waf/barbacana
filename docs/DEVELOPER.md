@@ -77,7 +77,7 @@ Run `make help` for the live list. Grouped by purpose below.
 
 | Target | What it does |
 |---|---|
-| `make check` | Fast local loop: preflight, fmt, vet, unit + integration tests, build, black-box, lint; summary in `.cache/verify/summary.json` |
+| `make check` | Fast local loop: expectations report (`REVIEW` when existing tests changed vs `VERIFY_BASE`, never fails), preflight, fmt, vet, unit + integration tests, build, black-box, lint; summary in `.cache/verify/summary.json` |
 | `make test` | Unit tests with race detector |
 | `make test-integration` | Integration tests (requires built binary) |
 | `make test-minimal` | End-to-end smoke test (build, serve, curl, reload, shutdown) |

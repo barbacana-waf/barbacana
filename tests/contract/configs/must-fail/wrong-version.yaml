@@ -1,0 +1,4 @@
+# expect-error: version: expected one of
+version: v9
+routes:
+  - upstream: http://app:8000

@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
 # Fast local check. Run it after any change: `make check`.
 #
-# It checks its own prerequisites, runs the fast checks (rules, fmt, vet,
-# unit tests, build, integration tests, black-box tests, lint), prints one
-# line per step and ends with a summary. It does not run the network scans
+# It checks its own prerequisites, runs the fast checks (expectations, rules,
+# fmt, vet, unit tests, build, integration tests, black-box tests, lint),
+# prints one line per step and ends with a summary. It does not run the network scans
 # of `make simulate-ci`.
 #
 # Output:
 #   .cache/verify/<step>.log   full output of each step
-#   .cache/verify/summary.json {ok, race_detector, steps:[{name,status,seconds,log}]}
+#   .cache/verify/summary.json {ok, race_detector, expectations_changed:[...],
+#                               steps:[{name,status,seconds,log}]}
 #
-# Exit code: 0 all steps passed, 1 a step failed, 2 a prerequisite is missing.
+# The first step, `expectations`, never fails the run. It lists existing test
+# files (present in the base ref) that were modified or deleted: black-box
+# scenarios, contract, matrix, ftw.yaml, e2e, ratelimit and any *_test.go.
+# PASS means none; REVIEW means a maintainer must approve each change (see
+# CLAUDE.md). The base is VERIFY_BASE, else origin/master, else master.
+#
+# Exit code: 0 all steps passed (REVIEW does not count), 1 a step failed,
+# 2 a prerequisite is missing.
 #
 # Environment:
 #   VERIFY_SKIP="lint blackbox"   space-separated steps to skip (shown as SKIP).
-#                                 Steps: rules fmt vet unit build integration
-#                                 blackbox lint
+#                                 Steps: expectations rules fmt vet unit build
+#                                 integration blackbox lint
+#   VERIFY_BASE=<ref>             base ref for the expectations step.
 set -u
 
 cd "$(dirname "$0")/.." || exit 2
@@ -145,7 +154,80 @@ step_build() { make -o rules build; }
 step_blackbox() { make -o rules -o build test-blackbox; }
 step_lint() { make lint; }
 
+# Existing expectations changed against the base ref. It only reports: it never
+# fails the run. It compares the working tree (committed, uncommitted and
+# untracked files) with the base. Files that are new are not listed.
+EXPECT_PATHS="tests/blackbox/scenarios/ tests/contract/ tests/matrix/ tests/ftw/ftw.yaml tests/e2e/ tests/ratelimit/"
+expectations_changed=""
+
+step_expectations() {
+	base=${VERIFY_BASE:-}
+	if [ -z "$base" ]; then
+		if git rev-parse --verify -q origin/master >/dev/null; then
+			base=origin/master
+		else
+			base=master
+		fi
+	fi
+	if ! git rev-parse --verify -q "$base^{commit}" >/dev/null; then
+		echo "expectations: base ref '$base' not found; set VERIFY_BASE"
+		return 1
+	fi
+	echo "base: $base"
+	# A temporary index holds the base plus the whole working tree, so the real
+	# index is not touched. Renames show as a delete plus an add.
+	tmpidx=$(mktemp -u)
+	if ! { GIT_INDEX_FILE=$tmpidx git read-tree "$base" &&
+		GIT_INDEX_FILE=$tmpidx git add -A .; }; then
+		rm -f "$tmpidx"
+		return 1
+	fi
+	changed=$(GIT_INDEX_FILE=$tmpidx git diff --cached --no-renames --name-only --diff-filter=MDT "$base")
+	rm -f "$tmpidx"
+	expectations_changed=$(printf '%s\n' "$changed" | while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		case "$f" in
+		*_test.go) echo "$f" ;;
+		*)
+			for p in $EXPECT_PATHS; do
+				case "$p" in
+				*/) case "$f" in "$p"*) echo "$f"; break ;; esac ;;
+				*) if [ "$f" = "$p" ]; then echo "$f"; break; fi ;;
+				esac
+			done
+			;;
+		esac
+	done)
+	if [ -n "$expectations_changed" ]; then
+		printf '%s\n' "$expectations_changed"
+	else
+		echo "none"
+	fi
+}
+
+run_expectations() {
+	log="$OUT/expectations.log"
+	if skipped expectations; then
+		record expectations SKIP 0 "" "VERIFY_SKIP"
+		return 0
+	fi
+	start=$(date +%s)
+	step_expectations >"$log" 2>&1
+	rc=$?
+	secs=$(($(date +%s) - start))
+	if [ "$rc" -ne 0 ]; then
+		# Could not compare. Say so, but never fail the run.
+		record expectations REVIEW "$secs" "$log" "could not compare, see log"
+	elif [ -n "$expectations_changed" ]; then
+		record expectations REVIEW "$secs" "$log" ""
+	else
+		record expectations PASS "$secs" "$log" ""
+	fi
+}
+
 # --- run -----------------------------------------------------------------------
+
+run_expectations
 
 if skipped rules; then
 	record rules SKIP 0 "" "VERIFY_SKIP"
@@ -182,7 +264,18 @@ ok=true
 [ "$failed" -eq 0 ] || ok=false
 
 {
-	printf '{\n  "ok": %s,\n  "race_detector": %s,\n  "steps": [\n' "$ok" "$race_detector"
+	printf '{\n  "ok": %s,\n  "race_detector": %s,\n  "expectations_changed": [' "$ok" "$race_detector"
+	efirst=1
+	while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		[ "$efirst" -eq 1 ] || printf ','
+		efirst=0
+		printf '\n    "%s"' "$f"
+	done <<VEOF
+$expectations_changed
+VEOF
+	[ "$efirst" -eq 1 ] || printf '\n  '
+	printf '],\n  "steps": [\n'
 	first=1
 	printf '%s' "$results" | while IFS='|' read -r n s t l; do
 		[ -n "$n" ] || continue
@@ -200,6 +293,12 @@ printf '%s' "$results" | while IFS='|' read -r n s t l; do
 	[ -n "$n" ] || continue
 	printf '%-12s %-5s %4ss  %s\n' "$n" "$s" "$t" "$l"
 done
+if [ -n "$expectations_changed" ]; then
+	echo
+	echo "Existing expectations changed (need maintainer approval):"
+	printf '%s\n' "$expectations_changed" | sed 's/^/  /'
+	echo "(list: $OUT/expectations.log)"
+fi
 if [ "$race_detector" = false ]; then
 	echo "NOTE: race detector SKIPPED (no C compiler)"
 fi

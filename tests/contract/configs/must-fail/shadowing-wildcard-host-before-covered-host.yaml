@@ -1,0 +1,11 @@
+# expect-error: shadows
+version: v1beta1
+routes:
+  - id: wildcard
+    match:
+      hosts: ["*.example.com"]
+    upstream: http://web:8000
+  - id: api
+    match:
+      hosts: [api.example.com]
+    upstream: http://api:8000

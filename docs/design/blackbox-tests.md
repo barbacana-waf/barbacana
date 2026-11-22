@@ -3,13 +3,15 @@
 
 > **When to read**: adding a new black-box scenario, modifying the test runner, troubleshooting a failing scenario, or adding a new feature that needs functional tests. **Not needed for**: writing Go unit tests or integration tests (use `testing.md`), understanding protection behavior (use `barbacana --catalog`).
 
-Black-box tests verify barbacana's HTTP-observable behavior by driving real requests through a compiled binary. The test suite uses [Hurl](https://hurl.dev) for declarative HTTP assertions and a Go test runner (`runner_test.go`) that boots the WAF once per scenario.
+Black-box tests verify barbacana's observable behavior by driving real requests through a compiled binary. The test suite uses [Hurl](https://hurl.dev) for declarative HTTP assertions and a Go test runner (`runner_test.go`) that boots the WAF once per scenario. A second kind of test, written in Go next to the runner, covers what Hurl cannot send or see (see "Go-based raw tests").
+
+**Scenario files are expectations.** A `.hurl` file or a scenario `config.yaml` says what the product must do. When one fails, the product is wrong until proven otherwise; do not edit the expectation to make it pass. See the rule on changing expectations in `CLAUDE.md`.
 
 ## Design principles
 
 1. **Scenario-based structure.** A test case is a (config, request, expectation) triple. Each scenario has its own config file and its own Hurl tests. Scenarios are isolated — adding a new one never modifies an existing one.
 
-2. **HTTP-observable behavior only.** Tests assert on status codes, response headers, and response bodies. Internal behavior — audit logs, Prometheus metrics, temp file cleanup, goroutine cancellation — belongs in Go unit and integration tests.
+2. **Observable behavior only, and that includes what the upstream received.** Tests assert on what a client can see (status codes, response headers, response bodies) and on what the upstream saw. Status alone cannot tell "blocked by the WAF" from "answered by something else", so the runner also checks the mock upstream's journal for every request (see "The upstream journal rule"). Internal behavior — audit log fields, metric labels, temp file cleanup, goroutine cancellation — belongs in Go unit and integration tests. The one exception is a property whose only outside signal is a metric (for example, a request must be counted even when the client leaves mid-response); that is a Go test in `tests/blackbox/` that reads the metrics endpoint from outside the process.
 
 3. **No external dependencies.** No containers, no Docker Compose, no external images, no network setup. The suite needs only the compiled `barbacana` binary, Go (for the mock upstream), and `hurl`.
 
@@ -24,8 +26,11 @@ Black-box tests verify barbacana's HTTP-observable behavior by driving real requ
 ```
 tests/blackbox/
 ├── runner_test.go                  # Go test runner (build tag: blackbox)
+├── journal_test.go                 # Upstream journal client and the journal rule
+├── rawsocket_test.go               # Go-based raw tests (raw sockets, metrics)
 ├── upstream/
-│   └── main.go                     # Mock upstream: echoes every request as JSON
+│   ├── main.go                     # Mock upstream: echoes every request as JSON
+│   └── journal.go                  # In-memory journal and its control endpoints
 └── scenarios/
     ├── blocking-sqli/              # One directory per scenario
     │   ├── config.yaml             # WAF config for this scenario
@@ -51,9 +56,9 @@ tests/blackbox/
 3. Write one or more Hurl files in `tests/`. Number them (`01-`, `02-`) for predictable execution order. Each file covers one concern.
 4. If the scenario needs generated fixtures (binary files, compressed payloads), add a `setup.sh` that creates a `tests/fixtures/` directory. The runner executes it before running Hurl.
 5. If the scenario uses OpenAPI validation, add `spec.yaml` in the scenario directory and reference it in `config.yaml` relative to the repo root.
-6. Run `make build && make test-blackbox` to verify.
+6. Run `make build && make test-blackbox` to verify (`SCENARIO=name` runs one).
 
-No changes to `runner_test.go`, the Makefile, or any other scenario are required.
+No changes to `runner_test.go`, the Makefile, or any other scenario are required. The journal rule applies to the new files automatically.
 
 ## Hurl conventions
 
@@ -63,6 +68,7 @@ No changes to `runner_test.go`, the Makefile, or any other scenario are required
 - Number files for ordering: `01-clean-get.hurl`, `02-sqli-blocked.hurl`.
 - One concern per file.
 - Always assert on the HTTP status code.
+- A request that must reach the upstream should assert something only the upstream says (`jsonpath "$.path"`), and a request that must be stopped by the WAF should assert the block body. The journal rule backs this up but does not replace it.
 - For blocked requests (403), assert on the JSON error body:
   ```hurl
   HTTP 403
@@ -96,6 +102,73 @@ The mock upstream (`tests/blackbox/upstream/main.go`) is a Go HTTP server on `:1
 The upstream also sets `Server: MockUpstream/1.0` and `X-Powered-By: Go` response headers so that header-stripping scenarios can verify the WAF removes them.
 
 Headers are returned as `map[string]string` (first value per key), enabling assertions like `jsonpath "$.headers.X-Custom"`.
+
+`/leak/5xx`, `/leak/ruby` and `/leak/sql-gzip` return content the WAF's response inspection must block. `/leak/sql-gzip` returns a database error message, gzip-compressed when the request accepts gzip.
+
+### Journal endpoints
+
+Every request the upstream receives is recorded in memory (id, time, method, path, raw query, selected request headers including `Accept-Encoding`, `X-Forwarded-For` and `X-Request-Id`, body size, SHA-256 of the body, and the status the upstream answered). Every response also carries `X-Mock-Journal-Id: <id>`.
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /__journal` | All entries since the last reset, as a JSON array |
+| `POST /__journal/reset` | Empty the journal (ids keep counting) |
+
+The `/__journal` prefix is reserved: no scenario routes to it through the WAF, and requests to it are not journaled. A Hurl file may read the journal directly from `{{upstream}}/__journal` to assert what the upstream was asked, for example the `Accept-Encoding` it received. The runner resets the journal before each Hurl file, so inside a file the journal holds only that file's requests.
+
+## The upstream journal rule
+
+Before each Hurl file the runner resets the journal. It runs the file with `--report-json`, then reads the journal and checks every request the file sent to the WAF (`{{host}}`), one entry at a time, redirect hops included. Requests sent straight to `{{upstream}}` are outside the rule. Files run one at a time so a journal belongs to one file; a scenario with a `.parallel` marker runs all its files in one hurl run and is checked as a whole.
+
+How the runner tells the two kinds of response apart: the upstream stamps `X-Mock-Journal-Id` on its responses and the WAF forwards it; a response the WAF made itself never has it. (The WAF does not forward a request id of its own to the upstream, so the id lives on the response.)
+
+| Response | Required |
+|---|---|
+| Has `X-Mock-Journal-Id` | The journal holds that entry, with the same method. Each id is carried by one response only. |
+| No id, status 4xx or 5xx | The upstream received nothing for it. This covers blocks, the WAF's own 404 for an unmatched route, 429, and a 400 for bad framing. |
+| No id, status 2xx or 3xx, not `OPTIONS` | Violation. The WAF only makes error responses and CORS preflight answers; a success nobody upstream answered came from something else, such as a route that does not exist. |
+| No id, `OPTIONS` | Allowed: a CORS preflight the WAF answers itself. If the preflight was forwarded, it carries the id and is checked as above. |
+| No id, 502/503/504, upstream received it | Allowed. An upstream timeout is a 504 made by the WAF while the upstream did receive the request. |
+| No id, 4xx/5xx, upstream received it, entry on a `/leak/` path | Allowed. Response inspection blocked the upstream's answer, so the upstream did receive the request. |
+| Journal entry no response accounts for | Violation. A retry or a stray request. |
+
+Detect-only routes need no special case: the request is allowed, so the response carries the id and the journal holds the entry. Rate-limit 429s and CORS preflights are WAF-made and so need no journal entry. A journal entry with no id on any response is paired with the WAF-made call whose time window contains it.
+
+A violation fails that scenario's test and reads like this:
+
+```
+upstream journal rule: 01.hurl entry 1 (call 1): GET /conformance/status/500 -> 403 is a WAF-generated response (no X-Mock-Journal-Id header), but the upstream received the request; journal held #1 GET /conformance/status/500 (upstream answered 500, body 0 bytes)
+```
+
+It names the file, the entry number, the request line, the status, and what the journal held.
+
+The rule has one blind spot: a test that expects a block but gets a genuine upstream answer passes it, because an upstream answer is legitimate. Assert the block body (`jsonpath "$.error" == "blocked"`) in blocked-attack tests to close that gap.
+
+### `journalReviewPending`
+
+`journalReviewPending` in `journal_test.go` lists Hurl files the rule is not applied to, as `scenario/file.hurl: reason`. It exists only so a finding can be reported without editing the scenario. It must be empty; an entry is a bug to resolve, not an exemption.
+
+## Go-based raw tests
+
+Some situations cannot be written in Hurl: malformed framing (a garbage chunk-size line), a chunked request with no body, a connection closed in the middle of a response, or a check on the metrics endpoint. For those, write a Go test in `rawsocket_test.go` (build tag `blackbox`). It reuses the runner's helpers: `bootWAF` boots barbacana with a scenario's `config.yaml`, `rawExchange` writes bytes on a socket, and `journalFetch` / `journalReset` read the upstream journal. The scenario directory holds only `config.yaml` (and `setup.sh` if needed); with no Hurl files, `TestBlackbox` skips it and `TestRaw/<scenario>` runs it.
+
+Rules for these tests: keep them deterministic; poll against a deadline instead of sleeping; check the journal for what the upstream received; give each one a clean-traffic request that proves normal traffic still passes. Run one with `make test-blackbox SCENARIO=<name>`.
+
+A subtest that records a known finding (the product does not meet the expectation) is skipped with a stated reason and runs when `BLACKBOX_KNOWN_FINDINGS=1` is set. Do not change its expectation.
+
+## Situation scenarios
+
+Scenarios that exist because a review found a bug in a situation the suite did not cover:
+
+| Scenario | Situation |
+|---|---|
+| `trusted-proxy-forged-xff` | Behind a trusted proxy, a forged left-hand `X-Forwarded-For` value buys no rate-limit budget; a different right-hand address has its own; IPv4 and IPv6 loopback peers; what the upstream receives |
+| `compressed-response-inspection` | A gzip-compressed database error is blocked with and without `Accept-Encoding: gzip` and with `br, gzip`; the upstream is asked for `gzip` only; a clean gzip response still passes compressed |
+| `raw-request-framing` (Go) | Empty and non-empty chunked requests with no Content-Type; a broken chunk-size line is 400 and never reaches the upstream |
+| `base64-behind-filler` | A SQL injection behind 12 KB of base64-encoded filler, in a form field and in a JSON string |
+| `base64-flood-disabled` | With `base64-decoding-flood` disabled, 60 harmless values plus one base64 injection is blocked; 60 harmless values pass |
+| `unmatched-route` | A path no route matches gets a JSON 404 from the WAF and the upstream receives nothing |
+| `client-abort-detect-only` (Go) | A client reset mid-response on a detect-only route still counts the request as `detected` |
 
 ## Coverage strategy
 
@@ -169,6 +242,8 @@ Detect-only mode does not apply to security headers (injection/stripping) — th
 | Content-type gating returns 415 | Yes | Yes |
 | Audit log JSON format and fields | — | Yes |
 | Prometheus metric names and labels | — | Yes |
+| What the upstream received (journal) | Yes, every request | — |
+| Malformed framing, aborted connections | Go test in `tests/blackbox/` | — |
 | Temp file cleanup after request | — | Yes |
 | Goroutine cancellation on timeout | — | Yes |
 | CRS evaluation timeout behavior | — | Yes |

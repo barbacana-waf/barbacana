@@ -118,7 +118,7 @@ test-blackbox: build ## Run black-box functional tests with Hurl (SCENARIO=name 
 	@command -v hurl >/dev/null || { echo "hurl not installed — see https://hurl.dev"; exit 1; }
 	@summary=$$(mktemp); trap 'rm -f $$summary' EXIT; \
 	 BLACKBOX_SUMMARY_FILE=$$summary \
-	   go test -tags=blackbox ./tests/blackbox/ -count=1 $(if $(VERBOSE),-v) $(if $(SCENARIO),-run TestBlackbox/$(SCENARIO)); \
+	   go test -tags=blackbox ./tests/blackbox/ -count=1 $(if $(VERBOSE),-v) $(if $(SCENARIO),-run "(TestBlackbox|TestRaw)/$(SCENARIO)"); \
 	 rc=$$?; \
 	 [ -s $$summary ] && cat $$summary; \
 	 exit $$rc

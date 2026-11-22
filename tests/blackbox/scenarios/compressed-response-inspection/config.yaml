@@ -1,0 +1,9 @@
+version: v1beta1
+port: 18080
+
+global:
+  mode: blocking
+
+# Response inspection of the database-error leak leaves is on by default.
+routes:
+  - upstream: http://localhost:19000

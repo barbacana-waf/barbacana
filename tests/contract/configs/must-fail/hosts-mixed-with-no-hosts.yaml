@@ -1,0 +1,9 @@
+# expect-error: has no match.hosts but route
+version: v1beta1
+routes:
+  - id: api
+    match:
+      hosts: [api.example.com]
+    upstream: http://api:8000
+  - id: rest
+    upstream: http://app:8000
