@@ -1,28 +1,57 @@
 package ratelimit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 )
 
 // KeyExtractor derives the rate-limit key from an incoming request.
 type KeyExtractor interface {
-	Extract(r *http.Request) (string, error)
+	// Extract returns the key for r. clientIP is the client address resolved
+	// by the caller (trusted-proxy aware); this package does not read it from
+	// the request itself.
+	Extract(r *http.Request, clientIP string) (string, error)
 }
 
-// IPExtractor uses the client IP from r.RemoteAddr, stripping the port.
-// Correct when barbacana terminates TLS directly (edge deployment).
+// IPExtractor keys on the client IP passed by the caller.
 type IPExtractor struct{}
 
-func (e IPExtractor) Extract(r *http.Request) (string, error) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func (e IPExtractor) Extract(_ *http.Request, clientIP string) (string, error) {
+	return normalizeIP(clientIP), nil
+}
+
+// normalizeIP keys an IPv4 client by its address and an IPv6 client by its
+// /64 prefix, so one subscriber cannot take a fresh budget per address.
+func normalizeIP(s string) string {
+	addr, err := netip.ParseAddr(s)
 	if err != nil {
-		// RemoteAddr has no port (e.g. a Unix socket path); use it as-is.
-		return r.RemoteAddr, nil
+		return s
 	}
-	return host, nil
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	p, err := addr.Prefix(64)
+	if err != nil {
+		return s
+	}
+	return p.String()
+}
+
+// maxKeyLen is the longest key stored as is; a longer one is replaced by its
+// SHA-256 hex digest so a header value cannot make entries arbitrarily large.
+const maxKeyLen = 64
+
+func boundKey(k string) string {
+	if len(k) <= maxKeyLen {
+		return k
+	}
+	sum := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(sum[:])
 }
 
 // HeaderExtractor reads the key from a specific HTTP header. When the header
@@ -32,17 +61,17 @@ type HeaderExtractor struct {
 	Header string
 }
 
-func (e HeaderExtractor) Extract(r *http.Request) (string, error) {
+func (e HeaderExtractor) Extract(r *http.Request, clientIP string) (string, error) {
 	val := r.Header.Get(e.Header)
 	if val == "" {
 		slog.WarnContext(r.Context(),
-			"rate-limit: configured header absent, falling back to RemoteAddr",
+			"rate-limit: configured header absent, falling back to client IP",
 			"header", e.Header,
-			"remote_addr", r.RemoteAddr,
+			"client_ip", clientIP,
 		)
-		return IPExtractor{}.Extract(r)
+		return normalizeIP(clientIP), nil
 	}
-	return val, nil
+	return boundKey(val), nil
 }
 
 // NewExtractor constructs the KeyExtractor described by cfg.

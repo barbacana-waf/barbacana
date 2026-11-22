@@ -164,6 +164,8 @@ Every stage from the request lifecycle above runs inside the single `barbacana` 
 
 ```
  1.  rate limiting                (sliding-window per-key; skip when no rate_limit: block configured)
+                                  per-process memory state, reset by a config reload; keys: client IP (IPv6 by /64),
+                                  or a header value (SHA-256 digest when > 64 bytes); an entry lives one window
  2.  request validation           (size, URL, header counts, methods, content-type gating)
  3.  normalization + protocol     (double-encode → path-norm → unicode-norm → smuggling → CRLF → null-byte → method-override)
  4.  body buffering               (readBody, once; capped at max_body_size+1; body restored between stages)

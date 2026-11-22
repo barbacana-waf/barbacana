@@ -11,6 +11,7 @@ version: v1beta1              # schema version, required
 host: "api.example.com"        # Mode 1: one or more hostnames, auto-TLS
                                 # (also accepts a list: [a.example.com, b.example.com])
 port: 8080                     # Mode 3: behind LB (mutually exclusive with host)
+trusted_proxies: []            # optional CIDR ranges / IPs of the load balancers whose X-Forwarded-For is trusted
 data_dir: "/data/barbacana"    # optional, default "/data/barbacana"
 metrics_port: 9090             # optional, default 0 (disabled)
 health_port: 8081              # optional, default 0 (disabled)
@@ -36,6 +37,7 @@ type Config struct {
     Version     string     `yaml:"version"`
     Hosts       HostList   `yaml:"host"`
     Port        int        `yaml:"port"`
+    TrustedProxies []string `yaml:"trusted_proxies"`
     DataDir     string     `yaml:"data_dir"`
     MetricsPort int        `yaml:"metrics_port"`
     HealthPort  int        `yaml:"health_port"`
@@ -62,6 +64,7 @@ is internal.
 | `version` | yes | — | must be `v1beta1`; `v1alpha1` is still accepted (schema-identical) but deprecated and logs a warning at load |
 | `host` | no | — | string or list of strings; one or more valid hostnames, each unique; mutually exclusive with `port` and with any route-level `match.hosts` |
 | `port` | no | `8080` (only when no `host` and no route has `match.hosts`) | integer 1–65535; mutually exclusive with `host` and with any route-level `match.hosts` |
+| `trusted_proxies` | no | `[]` | list of CIDR ranges or single IP addresses; compiled to the Caddy server's `trusted_proxies`. Empty keeps the connection's peer address as the client address. When the peer is in the list, the client address is the rightmost IP in its `X-Forwarded-For` that is not itself a trusted proxy (values a client puts in the header are to the left of what the load balancer appends, so they are never used), and Caddy forwards `X-Forwarded-For`/`-Proto`/`-Host` from that peer instead of replacing them. The client address feeds the audit log (`src_endpoint`) and the `rate_limit` key `source.type: ip`. Startup warns when `port` is set, a rate limit is keyed by IP, and the list is empty |
 | `data_dir` | no | `/data/barbacana` | directory must be writable; stores TLS certificates and ACME state — mount as a persistent volume in containers |
 | `metrics_port` | no | `0` (disabled) | integer 0–65535; `0` disables the listener; when non-zero, must differ from `port` and `health_port` |
 | `health_port` | no | `0` (disabled) | integer 0–65535; `0` disables the listener; when non-zero, must differ from `port` and `metrics_port` |
@@ -271,7 +274,8 @@ type Global struct {
 | `global.rate_limit.source.key` | string | — | required when `source.type` is `header` |
 | `global.rate_limit.backend.type` | enum | `memory` | currently must be `memory` |
 | `global.rate_limit.backend.max_keys` | int | `100000` | `>= 1` |
-| `global.rate_limit.backend.ttl` | duration | `10m` | `>= 1s` |
+| `global.rate_limit.backend.ttl` | duration | — | **Deprecated, ignored**: still accepted (a startup warning is logged when set). An entry lives as long as the `window` after its last request. |
+| `global.rate_limit.source.type: ip` key | — | — | The client address (see `trusted_proxies`). An IPv4 client is keyed by its address, an IPv6 client by its /64 prefix. A `header` key longer than 64 bytes is replaced by its SHA-256 hex digest. |
 
 **Byte sizes** accept suffixes: `B`, `KB`, `MB`, `GB` (powers of 1024). Bare integers are bytes.
 **Durations** use Go's `time.ParseDuration` syntax: `500ms`, `10s`, `2m`, etc.

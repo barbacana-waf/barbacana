@@ -87,7 +87,7 @@ func (h *Handler) runRateLimit(ctx context.Context, _ http.ResponseWriter, r *ht
 	}
 	// Extract and Allow are interface methods that may error in future
 	// backends (e.g. Redis); current memory backend and extractors never do.
-	key, _ := h.rateExtractor.Extract(r)
+	key, _ := h.rateExtractor.Extract(r, ac.clientIP)
 	allowed, _ := h.rateLimiter.Allow(ctx, key)
 	if allowed {
 		return stageOutcome{}

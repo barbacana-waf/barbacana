@@ -114,6 +114,19 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		server["automatic_https"] = map[string]any{"disable": true}
 	}
 
+	// Behind a load balancer: trust X-Forwarded-For from these peers. Caddy
+	// then computes the client IP from it and reverse_proxy forwards it.
+	// Strict mode reads the header right to left and takes the first address
+	// that is not a trusted proxy. The default takes the leftmost value, which
+	// is whatever the client put there before the balancer appended to it.
+	if len(c.TrustedProxies) > 0 {
+		server["trusted_proxies"] = map[string]any{
+			"source": "static",
+			"ranges": c.TrustedProxies,
+		}
+		server["trusted_proxies_strict"] = 1
+	}
+
 	// Slow-request protection: header read timeout.
 	if c.Global.Protocol.SlowRequestHeaderTimeout != "" {
 		server["read_header_timeout"] = c.Global.Protocol.SlowRequestHeaderTimeout

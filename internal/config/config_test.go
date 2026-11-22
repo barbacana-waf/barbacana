@@ -799,6 +799,83 @@ func TestValidateRejectsUnknownMethod(t *testing.T) {
 	}
 }
 
+// `trusted_proxies` is validated and compiled to the server's trusted_proxies.
+func TestValidateTrustedProxies(t *testing.T) {
+	const base = "version: v1beta1\nroutes:\n  - upstream: http://app:8000\n"
+	if _, err := loadYAMLErr(base + "trusted_proxies: [10.0.0.0/8, 192.168.1.5, \"fd00::/8\"]\nport: 8080\n"); err != nil {
+		t.Fatalf("valid ranges rejected: %v", err)
+	}
+	for _, bad := range []string{"not-an-ip", "10.0.0.0/33", "10.0.0.0/", ""} {
+		_, err := loadYAMLErr(base + "port: 8080\ntrusted_proxies: [\"" + bad + "\"]\n")
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+			t.Errorf("trusted_proxies %q: err = %v, want a trusted_proxies error", bad, err)
+		}
+	}
+}
+
+func TestCompileTrustedProxies(t *testing.T) {
+	const base = "version: v1beta1\nport: 8080\nroutes:\n  - upstream: http://app:8000\n"
+	if got, ok := compiledProxyServer(t, base)["trusted_proxies"]; ok {
+		t.Errorf("trusted_proxies = %v by default, want the field omitted", got)
+	}
+	srv := compiledProxyServer(t, base+"trusted_proxies: [10.0.0.0/8, 192.168.1.5]\n")
+	tp, ok := srv["trusted_proxies"].(map[string]any)
+	if !ok {
+		t.Fatalf("trusted_proxies missing or wrong shape: %v", srv["trusted_proxies"])
+	}
+	if tp["source"] != "static" {
+		t.Errorf("source = %v, want static", tp["source"])
+	}
+	// Without strict mode the client address is the leftmost
+	// X-Forwarded-For value, which the client controls.
+	if srv["trusted_proxies_strict"] != float64(1) {
+		t.Errorf("trusted_proxies_strict = %v, want 1", srv["trusted_proxies_strict"])
+	}
+	ranges, _ := tp["ranges"].([]any)
+	if len(ranges) != 2 || ranges[0] != "10.0.0.0/8" || ranges[1] != "192.168.1.5" {
+		t.Errorf("ranges = %v", tp["ranges"])
+	}
+}
+
+func TestWarnRateLimitByIPBehindProxyWithoutTrustedProxies(t *testing.T) {
+	const rl = "global:\n  rate_limit:\n    requests: 5\n    window: 1m\n    source: {type: ip}\n"
+	for _, tc := range []struct {
+		name, yaml string
+		want       bool
+	}{
+		{"port, ip limit, no proxies", "port: 8080\n" + rl, true},
+		{"trusted proxies set", "port: 8080\ntrusted_proxies: [10.0.0.0/8]\n" + rl, false},
+		{"no rate limit", "port: 8080\n", false},
+	} {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		_, err := loadYAMLErr("version: v1beta1\nroutes:\n  - upstream: http://app:8000\n" + tc.yaml)
+		slog.SetDefault(prev)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.Contains(buf.String(), "trusted_proxies"); got != tc.want {
+			t.Errorf("%s: warning emitted = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// `backend.ttl` is still accepted but warns.
+func TestRateLimitBackendTTLDeprecated(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	_, err := loadYAMLErr("version: v1beta1\nport: 8080\nroutes:\n  - upstream: http://app:8000\nglobal:\n  rate_limit:\n    requests: 5\n    window: 1m\n    source: {type: ip}\n    backend: {type: memory, ttl: 5m}\n")
+	slog.SetDefault(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "backend.ttl is deprecated") {
+		t.Errorf("no deprecation warning: %s", buf.String())
+	}
+}
+
 // The response window is its own setting: 32KB by default, overridable per
 // route, independent of max_inspect_size.
 func TestResponseInspectSizeDefaultAndOverride(t *testing.T) {

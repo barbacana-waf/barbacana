@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New `inspection.max_response_inspect_size` (default `32KB`, global or per route): how much of each response body the response-phase rules evaluate. It used to be `max_inspect_size` (128KB), which made every HTML or JSON response of 128KB or more cost about 45ms of CPU once such responses stopped being released unexamined. The smaller default brings that to about 12ms; a leak past the first 32KB of a response is not caught unless the window is raised.
 
+- Rate limiting hardened: memory now follows the requests actually recorded (a key's first request no longer reserves room for `requests` timestamps), IPv6 clients share one budget per /64, header-sourced keys longer than 64 bytes are stored as a SHA-256 digest, and an entry lives one `window` after its last request so quota is never restored mid-window. `rate_limit.backend.ttl` is deprecated and ignored.
+
+- New top-level `trusted_proxies` (CIDR ranges or IPs). Behind a load balancer, the audit log's source address and the IP rate-limit key are now the client taken from `X-Forwarded-For` when the peer is trusted, and the upstream receives the client's `X-Forwarded-For` instead of the balancer's address; a startup warning flags an IP-keyed rate limit on `port` with no trusted proxies.
+
 ### Fixed
 
 - Every route now has a unique effective ID: an explicit `id`, else one generated from its first path, else its first host, else `default`. Two routes that end up with the same ID (for example `/admin/*` and `/admin*`, or two host-only routes) used to silently share one policy; they now fail to load, with a message asking for an explicit `id` on both. Configurations that relied on this no longer load.

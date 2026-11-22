@@ -155,6 +155,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	reqID := getRequestID(r)
 	ac := newAuditCollector()
+	ac.clientIP = clientIPOf(r)
 	startTime := time.Now()
 	// Upstream round-trip time, populated by runResponsePhase when the
 	// request reaches the proxy hop. Stays zero for requests blocked
@@ -285,6 +286,10 @@ type auditCollector struct {
 	cwes         map[string]bool
 	seenProt     map[string]bool
 	anomalyScore int
+	// clientIP is the client address computed once per request: Caddy's
+	// client IP (the forwarded client when the peer is a trusted proxy),
+	// else the connection's remote address.
+	clientIP string
 }
 
 func newAuditCollector() *auditCollector {
@@ -355,13 +360,11 @@ func (ac *auditCollector) hasMatches() bool { return len(ac.protections) > 0 }
 // span context from ctx, so this function does not need to look up
 // the trace ID itself.
 func (h *Handler) emitAudit(ctx context.Context, r *http.Request, reqID string, ac *auditCollector, action string, responseCode int) {
-	sourceIP, sourcePortStr, _ := net.SplitHostPort(r.RemoteAddr)
-	if sourceIP == "" {
-		sourceIP = r.RemoteAddr
-	}
+	sourceIP := ac.clientIP
+	// The peer's port belongs to the peer, not to a forwarded client.
 	sourcePort := 0
-	if sourcePortStr != "" {
-		if p, err := strconv.Atoi(sourcePortStr); err == nil {
+	if peer, portStr, err := net.SplitHostPort(r.RemoteAddr); err == nil && peer == sourceIP {
+		if p, err := strconv.Atoi(portStr); err == nil {
 			sourcePort = p
 		}
 	}
@@ -410,3 +413,15 @@ func getRequestID(r *http.Request) string {
 }
 
 var _ caddyhttp.MiddlewareHandler = (*Handler)(nil)
+
+// clientIPOf returns the client address Caddy computed from trusted_proxies
+// (caddyhttp.ClientIPVarKey), falling back to the connection's remote address.
+func clientIPOf(r *http.Request) string {
+	if ip, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string); ok && ip != "" {
+		return ip
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
