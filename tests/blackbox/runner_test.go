@@ -69,8 +69,25 @@ func recordScenario(passed bool, hurlFileCount int) {
 	runStats.hurlFiles += hurlFileCount
 }
 
+// pkgDir is tests/blackbox, rootDir the repository root. Both are absolute
+// and fixed in TestMain before anything changes directory.
+var pkgDir, rootDir string
+
 func TestMain(m *testing.M) {
+	var err error
+	if pkgDir, err = os.Getwd(); err != nil {
+		fmt.Fprintln(os.Stderr, "getwd:", err)
+		os.Exit(1)
+	}
+	rootDir = filepath.Join(pkgDir, "..", "..")
+	// Change to repo root so config-relative paths (e.g. OpenAPI spec paths)
+	// resolve correctly: the barbacana binary is launched from here.
+	if err := os.Chdir(rootDir); err != nil {
+		fmt.Fprintln(os.Stderr, "chdir to repo root:", err)
+		os.Exit(1)
+	}
 	code := m.Run()
+	stopUpstream()
 	// go-test buffers everything the test binary writes to stdout/stderr
 	// and only flushes it with -v or on failure — which defeats "tell me
 	// how many tests ran" on a passing quiet run. Write the summary to
@@ -167,11 +184,7 @@ func startProcess(ctx context.Context, t *testing.T, out io.Writer, name string,
 // scenarioDir returns the absolute path to the scenarios/ directory.
 func scenarioDir(t *testing.T) string {
 	t.Helper()
-	dir, err := filepath.Abs(filepath.Join("scenarios"))
-	if err != nil {
-		t.Fatalf("resolve scenarios dir: %v", err)
-	}
-	return dir
+	return filepath.Join(pkgDir, "scenarios")
 }
 
 // listScenarios returns sorted scenario directory names.
@@ -216,55 +229,107 @@ func requireHurl(t *testing.T) string {
 // requireBarbacana fails fast if the binary is not built.
 func requireBarbacana(t *testing.T) string {
 	t.Helper()
-	// Look in the repo root (two levels up from tests/blackbox/).
-	bin, err := filepath.Abs(filepath.Join("..", "..", "barbacana"))
-	if err != nil {
-		t.Fatalf("resolve barbacana binary: %v", err)
-	}
+	bin := filepath.Join(rootDir, "barbacana")
 	if _, err := os.Stat(bin); err != nil {
 		t.Fatalf("barbacana binary not found at %s — run 'make build' first", bin)
 	}
 	return bin
 }
 
-// repoRoot returns the absolute path to the repository root.
-func repoRoot(t *testing.T) string {
+// The mock upstream lives for the whole test binary run. The first test
+// that needs it starts it; TestMain stops it.
+var upstreamProc struct {
+	sync.Mutex
+	cancel context.CancelFunc
+	cmd    *exec.Cmd
+}
+
+func ensureUpstream(t *testing.T) {
 	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
+	upstreamProc.Lock()
+	defer upstreamProc.Unlock()
+	if upstreamProc.cmd != nil {
+		return
 	}
-	return root
+	ctx, cancel := context.WithCancel(context.Background())
+	// Run the package, not one file: the upstream spans several files.
+	cmd := startProcess(ctx, t, os.Stderr, "go", "run", "./tests/blackbox/upstream")
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer readyCancel()
+	if err := waitForPort(readyCtx, upstreamAddr); err != nil {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("upstream not ready: %v", err)
+	}
+	upstreamProc.cancel, upstreamProc.cmd = cancel, cmd
+}
+
+func stopUpstream() {
+	upstreamProc.Lock()
+	defer upstreamProc.Unlock()
+	if upstreamProc.cmd == nil {
+		return
+	}
+	upstreamProc.cancel()
+	_ = upstreamProc.cmd.Wait()
+	upstreamProc.cmd = nil
+}
+
+// runSetup runs the scenario's setup.sh, if it has one.
+func runSetup(t *testing.T, scenarioPath string) {
+	t.Helper()
+	setupScript := filepath.Join(scenarioPath, "setup.sh")
+	if _, err := os.Stat(setupScript); err != nil {
+		return
+	}
+	cmd := exec.Command("bash", setupScript)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("setup.sh: %v", err)
+	}
+}
+
+// bootWAF starts barbacana with the given config and waits until it accepts
+// connections on the WAF port. The returned stop function tears it down and
+// waits for the port to be released; it is also registered with t.Cleanup,
+// so calling it is optional. The WAF output is replayed into t.Log when the
+// test ends.
+func bootWAF(t *testing.T, configFile string) (stop func()) {
+	t.Helper()
+	barbacana := requireBarbacana(t)
+	wafCtx, wafCancel := context.WithCancel(context.Background())
+	wafLog := &syncBuffer{}
+	wafCmd := startProcess(wafCtx, t, wafLog, barbacana, "--config", configFile)
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			wafCancel()
+			_ = wafCmd.Wait()
+			if out := strings.TrimSpace(wafLog.String()); out != "" {
+				t.Logf("barbacana output:\n%s", out)
+			}
+			downCtx, downCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer downCancel()
+			if err := waitForPortDown(downCtx, wafAddr); err != nil {
+				t.Logf("warning: WAF port did not release: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readyCancel()
+	if err := waitForPort(readyCtx, wafAddr); err != nil {
+		t.Fatalf("WAF not ready: %v", err)
+	}
+	return stop
 }
 
 func TestBlackbox(t *testing.T) {
 	hurlBin := requireHurl(t)
-	barbacana := requireBarbacana(t)
+	requireBarbacana(t)
 	scenariosRoot := scenarioDir(t)
-
-	// Change to repo root so config-relative paths (e.g. OpenAPI spec paths)
-	// resolve correctly — the barbacana binary is launched from here.
-	root := repoRoot(t)
-	if err := os.Chdir(root); err != nil {
-		t.Fatalf("chdir to repo root %s: %v", root, err)
-	}
-
-	// ── Start mock upstream (lives for the whole test) ──────────────
-	upstreamCtx, upstreamCancel := context.WithCancel(context.Background())
-	defer upstreamCancel()
-
-	upstreamMain := filepath.Join(scenariosRoot, "..", "upstream", "main.go")
-	upstreamCmd := startProcess(upstreamCtx, t, os.Stderr, "go", "run", upstreamMain)
-	defer func() {
-		upstreamCancel()
-		_ = upstreamCmd.Wait()
-	}()
-
-	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer readyCancel()
-	if err := waitForPort(readyCtx, upstreamAddr); err != nil {
-		t.Fatalf("upstream not ready: %v", err)
-	}
+	ensureUpstream(t)
 
 	// ── Run each scenario as a subtest ──────────────────────────────
 	for _, name := range listScenarios(t, scenariosRoot) {
@@ -279,84 +344,84 @@ func TestBlackbox(t *testing.T) {
 				t.Skipf("no config.yaml")
 			}
 
-			// Run per-scenario setup if present.
-			setupScript := filepath.Join(scenarioPath, "setup.sh")
-			if _, err := os.Stat(setupScript); err == nil {
-				cmd := exec.Command("bash", setupScript)
-				cmd.Stderr = os.Stderr
-				if err := cmd.Run(); err != nil {
-					t.Fatalf("setup.sh: %v", err)
-				}
-			}
-
-			// Start WAF. Route its stdout+stderr into a per-scenario
-			// buffer; replay via t.Log only if this subtest fails (or
-			// -v is in effect), so a clean run stays quiet.
-			wafCtx, wafCancel := context.WithCancel(context.Background())
-			defer wafCancel()
-
-			wafLog := &syncBuffer{}
-			wafCmd := startProcess(wafCtx, t, wafLog, barbacana, "--config", configFile)
-			defer func() {
-				wafCancel()
-				_ = wafCmd.Wait()
-				if out := strings.TrimSpace(wafLog.String()); out != "" {
-					t.Logf("barbacana output:\n%s", out)
-				}
-			}()
-
-			readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer readyCancel()
-			if err := waitForPort(readyCtx, wafAddr); err != nil {
-				t.Fatalf("WAF not ready: %v", err)
-			}
-
-			// Collect Hurl files.
+			// Scenarios without Hurl files are driven by a Go test.
 			files := hurlFiles(t, scenarioPath)
 			if len(files) == 0 {
 				t.Skipf("no .hurl files")
 			}
 			scenarioFiles = len(files)
 
-			// Build hurl command.
-			args := []string{
-				"--test",
-				"--variable", "host=" + hostURL,
-				"--variable", "upstream=" + upstreamURL,
-			}
+			runSetup(t, scenarioPath)
+			bootWAF(t, configFile)
+
 			// Scenarios that drop a `.parallel` marker file in their root
-			// run all their .hurl files concurrently. Used by scenarios
-			// that exercise race-condition-shaped properties (e.g. the
-			// audit-collector dedup under load) — the marker exists so
-			// the parallel switch lives next to the scenario asserting
-			// the property, not as a runner-wide flag.
+			// run all their .hurl files concurrently, in one hurl run.
+			// Used by scenarios that exercise race-condition-shaped
+			// properties (e.g. the audit-collector dedup under load) — the
+			// marker exists so the parallel switch lives next to the
+			// scenario asserting the property, not as a runner-wide flag.
+			// Every other scenario runs its files one at a time, in order,
+			// so the upstream journal belongs to exactly one file.
+			groups := make([][]string, 0, len(files))
 			if _, err := os.Stat(filepath.Join(scenarioPath, ".parallel")); err == nil {
-				args = append(args, "--parallel", "--jobs", "16")
+				groups = append(groups, files)
+			} else {
+				for _, f := range files {
+					groups = append(groups, []string{f})
+				}
 			}
-			args = append(args, files...)
-
-			cmd := exec.Command(hurlBin, args...)
-			out, err := cmd.CombinedOutput()
-			t.Log(strings.TrimSpace(string(out)))
-			if err != nil {
-				t.Fatalf("hurl failed:\n%s", out)
-			}
-
-			// Tear down WAF and wait for port to be released.
-			wafCancel()
-			_ = wafCmd.Wait()
-
-			downCtx, downCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer downCancel()
-			if err := waitForPortDown(downCtx, wafAddr); err != nil {
-				t.Logf("warning: WAF port did not release: %v", err)
+			for _, group := range groups {
+				runHurlGroup(t, hurlBin, name, group, len(groups) == 1 && len(files) > 1)
 			}
 		})
 		// Filtered-out scenarios (go test -run TestBlackbox/X) never
 		// executed the subtest body; skip them in the summary so the
 		// count reflects what actually ran.
-		if scenarioRan {
+		if scenarioRan && scenarioFiles > 0 {
 			recordScenario(ok, scenarioFiles)
 		}
+	}
+}
+
+// runHurlGroup runs one hurl invocation over files, then applies the
+// upstream journal rule to every request the files sent to the WAF.
+func runHurlGroup(t *testing.T, hurlBin, scenario string, files []string, parallel bool) {
+	t.Helper()
+	journalReset(t)
+	reportDir := t.TempDir()
+	args := []string{
+		"--test",
+		"--report-json", reportDir,
+		"--variable", "host=" + hostURL,
+		"--variable", "upstream=" + upstreamURL,
+	}
+	if parallel {
+		args = append(args, "--parallel", "--jobs", "16")
+	}
+	args = append(args, files...)
+
+	out, err := exec.Command(hurlBin, args...).CombinedOutput()
+	t.Log(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Errorf("hurl failed:\n%s", out)
+	}
+
+	// A file on the review list is still run; only the journal rule is held back.
+	for _, f := range files {
+		key := scenario + "/" + filepath.Base(f)
+		if reason, pending := journalReviewPending[key]; pending {
+			t.Logf("journal rule not applied to %s: %s", key, reason)
+			return
+		}
+	}
+	calls, rerr := readHurlReport(reportDir)
+	if rerr != nil {
+		if err == nil { // when hurl failed, the failure above is the news
+			t.Errorf("read hurl report: %v", rerr)
+		}
+		return
+	}
+	for _, v := range checkJournal(calls, journalFetch(t)) {
+		t.Errorf("upstream journal rule: %s", v)
 	}
 }

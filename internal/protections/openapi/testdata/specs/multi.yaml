@@ -1,0 +1,25 @@
+openapi: "3.0.0"
+info:
+  title: Multi
+  version: "1.0"
+paths:
+  /things:
+    post:
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        "201":
+          description: Created

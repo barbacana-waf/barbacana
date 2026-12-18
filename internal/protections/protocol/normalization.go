@@ -109,7 +109,8 @@ func (UnicodeNorm) Evaluate(ctx context.Context, r *http.Request) protections.De
 // ── path-normalization ──────────────────────────────────────────────
 
 // PathNorm resolves `../`, `./`, `//`, backslash, and encoded variants
-// in request paths. This is a transformation protection.
+// in the inspection path, and blocks a request whose decoded path has a
+// `..` segment.
 type PathNorm struct{}
 
 func (PathNorm) Name() string     { return PathNormalization }
@@ -130,6 +131,7 @@ func (PathNorm) Evaluate(ctx context.Context, r *http.Request) protections.Decis
 	}
 	p := ip.Path
 	p = strings.ReplaceAll(p, "\\", "/")
+	traversal := hasDotDotSegment(p)
 	for strings.Contains(p, "//") {
 		p = strings.ReplaceAll(p, "//", "/")
 	}
@@ -139,6 +141,22 @@ func (PathNorm) Evaluate(ctx context.Context, r *http.Request) protections.Decis
 	}
 	ip.Path = p
 	ip.RawPath = ""
+	// The canonical form is already in the inspection path, so in
+	// detect_only the later stages still see it. r.URL is not rewritten:
+	// the upstream receives the original path.
+	if traversal {
+		return protections.Block(PathNormalization, "path contains a .. segment")
+	}
 	return protections.Allow()
 }
 
+// hasDotDotSegment reports whether the decoded path, with backslashes
+// already turned into slashes, has a segment that is exactly "..".
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}

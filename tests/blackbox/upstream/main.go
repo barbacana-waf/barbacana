@@ -72,6 +72,27 @@ func leakRubyTemplate(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("<html><body><%= 7*7 %></body></html>"))
 }
 
+// leakSQLGzip returns a MySQL error message, gzip-compressed with
+// Content-Encoding: gzip when the request accepts gzip. Pairs with the
+// compressed-response scenario: the WAF must inspect the decompressed text.
+// The upstream only honours "gzip"; a client list such as "br, gzip" must
+// have been narrowed to "gzip" before it got here.
+func leakSQLGzip(w http.ResponseWriter, r *http.Request) {
+	const msg = "You have an error in your SQL syntax; check the manual that " +
+		"corresponds to your MySQL server version for the right syntax to use near 'x' at line 1"
+	w.Header().Set("Content-Type", "text/plain")
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		gw := gzip.NewWriter(w)
+		_, _ = gw.Write([]byte(msg))
+		_ = gw.Close()
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(msg))
+}
+
 // onePixelPNG is a valid 67-byte 1x1 transparent PNG used by
 // /conformance/binary to exercise binary passthrough.
 var onePixelPNG = []byte{
@@ -684,11 +705,13 @@ func main() {
 	// `enable: [<leaf>]` scenario does.
 	mux.HandleFunc("/leak/5xx", leak5xx)
 	mux.HandleFunc("/leak/ruby", leakRubyTemplate)
+	mux.HandleFunc("/leak/sql-gzip", leakSQLGzip)
 
 	// Legacy echo handler used by every scenario that does not rely on
 	// conformance endpoints.
 	mux.HandleFunc("/", handler)
 
 	fmt.Fprintf(os.Stderr, "upstream listening on %s\n", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	// Every request except the /__journal control endpoints is journaled.
+	log.Fatal(http.ListenAndServe(addr, withJournal(&journal{}, mux)))
 }

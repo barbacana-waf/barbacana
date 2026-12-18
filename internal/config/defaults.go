@@ -17,6 +17,7 @@ const (
 
 	defaultEvaluationTimeout       = "50ms"
 	defaultMaxInspectSize          = "128KB"
+	defaultMaxResponseInspectSize  = "32KB"
 	defaultMaxMemoryBuffer         = "128KB"
 	defaultDecompressionRatioLimit = 100
 	defaultJSONDepth               = 20
@@ -139,6 +140,9 @@ func applyInspectionDefaults(i *InspectionCfg) {
 	}
 	if i.MaxInspectSize == "" {
 		i.MaxInspectSize = defaultMaxInspectSize
+	}
+	if i.MaxResponseInspectSize == "" {
+		i.MaxResponseInspectSize = defaultMaxResponseInspectSize
 	}
 	if i.MaxMemoryBuffer == "" {
 		i.MaxMemoryBuffer = defaultMaxMemoryBuffer

@@ -1,0 +1,4 @@
+# expect-error: scheme must be http or https
+version: v1beta1
+routes:
+  - upstream: ftp://app:8080

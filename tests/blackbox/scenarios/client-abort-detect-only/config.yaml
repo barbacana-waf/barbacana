@@ -1,0 +1,12 @@
+version: v1beta1
+port: 18080
+# Not one of the suite's own ports (18080, 19000); only this scenario uses it.
+metrics_port: 19091
+
+# No Hurl files: TestRaw/client-abort-detect-only (rawsocket_test.go) sends an
+# attack, closes the socket in the middle of the response and reads the
+# metrics endpoint, which Hurl files do not do.
+routes:
+  - id: tuning
+    upstream: http://localhost:19000
+    mode: detect_only

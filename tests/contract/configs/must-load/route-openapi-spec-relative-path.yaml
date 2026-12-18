@@ -1,0 +1,6 @@
+# Protects: a route with an OpenAPI spec loads; the path is relative to tests/contract.
+version: v1beta1
+routes:
+  - upstream: http://app:8000
+    openapi:
+      spec: fixtures/petstore.yaml

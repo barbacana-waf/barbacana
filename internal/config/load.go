@@ -24,6 +24,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	warnDeprecatedProtocolKeys(&c.Global.Protocol)
 	applyDefaults(&c)
 	if err := validate(&c); err != nil {
 		return nil, fmt.Errorf("validate config %s: %w", path, err)
@@ -33,4 +34,19 @@ func Load(path string) (*Config, error) {
 			"path", path, "version", VersionV1Alpha1, "use", VersionV1Beta1)
 	}
 	return &c, nil
+}
+
+// warnDeprecatedProtocolKeys warns about HTTP/2 limits that the pinned Caddy
+// cannot enforce. It runs before defaults are applied so that only keys the
+// operator set are reported.
+func warnDeprecatedProtocolKeys(p *ProtocolCfg) {
+	for key, set := range map[string]bool{
+		"http2_max_concurrent_streams":   p.HTTP2MaxConcurrentStreams != nil,
+		"http2_max_continuation_frames":  p.HTTP2MaxContinuationFrames != nil,
+		"http2_max_decoded_header_bytes": p.HTTP2MaxDecodedHeaderBytes != nil,
+	} {
+		if set {
+			slog.Warn(key+" is deprecated and ignored: the HTTP server cannot enforce it", "scope", "global.protocol")
+		}
+	}
 }

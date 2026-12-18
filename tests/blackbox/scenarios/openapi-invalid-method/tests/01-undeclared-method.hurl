@@ -1,4 +1,4 @@
 # DELETE /users is not declared in the OpenAPI spec (only GET).
-# The OpenAPI validator returns 404 when a method isn't found for a path.
+# The method is reported as openapi-method-not-in-spec, 405.
 DELETE {{host}}/users
-HTTP 404
+HTTP 405

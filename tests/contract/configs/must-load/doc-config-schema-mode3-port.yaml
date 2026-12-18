@@ -1,0 +1,4 @@
+version: v1beta1
+port: 8080
+routes:
+  - upstream: http://api:8000

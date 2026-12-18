@@ -1,2 +1,2 @@
-GET {{host}}/allow-rce-unix-command/?cmd=x%7Ccat%20abc
+GET {{host}}/allow-command-injection-unix-commands/?cmd=x%7Ccat%20abc
 HTTP 200

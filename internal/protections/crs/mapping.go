@@ -71,7 +71,6 @@ func collectRuleIDs(m map[int]string, l protections.Leaf, curatedIDs map[int]boo
 	}
 }
 
-
 // RuleIDToSubProtection returns the canonical sub-protection name for a
 // CRS rule ID, or "" if the rule is orchestration or unknown. The curated
 // subpackage is consulted first so curated rule IDs always resolve to

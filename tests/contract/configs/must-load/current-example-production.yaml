@@ -1,0 +1,43 @@
+version: v1beta1
+# Production deployment: plain HTTP behind a TLS-terminating load
+# balancer, with all three ports explicitly set to what the Helm chart
+# and docker-compose examples ship. For auto-TLS, swap "port" for a
+# top-level "host:" — everything else stays the same.
+
+# Main proxy port — clients (or the upstream load balancer) hit this.
+port: 8080
+
+# Load balancers in front of barbacana (CIDR ranges or IPs). Their
+# X-Forwarded-For is trusted, so the audit log and IP rate limits see the real
+# client. Leave unset only if clients connect directly.
+# trusted_proxies: [10.0.0.0/8]
+
+# /metrics — Prometheus scrape target. Labels include route IDs and
+# protection names; keep this port on an internal network only.
+metrics_port: 9090
+
+# /healthz and /readyz — liveness and readiness probes for the
+# orchestrator (Kubernetes, systemd, compose healthchecks).
+health_port: 8081
+
+data_dir: /data/barbacana   # persistent volume: TLS certs + ACME state
+
+# Audit log format — one of "ocsf" (default; OCSF v1.2.0 HTTP Activity)
+# or "ecs" (Elastic Common Schema 8.x). Stdout emission is unconditional;
+# this only selects the wire schema.
+audit_log:
+  format: ocsf
+
+# Tracing — opt-in. With this block omitted (or `enabled: false`) no
+# exporter is created. Standard OTEL_EXPORTER_OTLP_* env vars are
+# honored as fallback when the YAML field is empty.
+# tracing:
+#   enabled: true
+#   protocol: grpc
+#   endpoint: otel-collector.observability.svc.cluster.local:4317
+#   insecure: true
+
+routes:
+  - match:
+      paths: ["/api/*"]
+    upstream: http://api:8000

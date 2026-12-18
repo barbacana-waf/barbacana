@@ -9,6 +9,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,7 +50,9 @@ func runServe(configPath string) error {
 		return fmt.Errorf("resolve config: %w", err)
 	}
 	warnDetectOnly(resolved, logger)
-	pipeline.RegisterConfigs(resolved)
+	if err := pipeline.RegisterConfigs(resolved); err != nil {
+		return err
+	}
 
 	// Audit log format is process-wide; validation guarantees the
 	// value is "ocsf" or "ecs" by the time we get here.
@@ -109,7 +112,7 @@ func runServe(configPath string) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err = waitForSignals(ctx, &reloader{path: configPath, logger: logger, resolved: resolved})
+	err = waitForSignals(ctx, &reloader{path: configPath, logger: logger, cfg: cfg, resolved: resolved})
 	if healthSrv != nil {
 		shutdownAux(healthSrv, "health", logger)
 	}
@@ -197,17 +200,38 @@ func waitForSignals(ctx context.Context, rl *reloader) error {
 	}
 }
 
+// restartOnlyChanges names the settings that differ between the running and the
+// new config and that are only read at startup: the health and metrics
+// listeners, the tracing provider and the audit format.
+func restartOnlyChanges(old, next *config.Config) []string {
+	var changed []string
+	if old.MetricsPort != next.MetricsPort {
+		changed = append(changed, "metrics_port")
+	}
+	if old.HealthPort != next.HealthPort {
+		changed = append(changed, "health_port")
+	}
+	if !reflect.DeepEqual(old.Tracing, next.Tracing) {
+		changed = append(changed, "tracing")
+	}
+	if old.AuditLog.Format != next.AuditLog.Format {
+		changed = append(changed, "audit_log.format")
+	}
+	return changed
+}
+
 // reloader holds what a SIGHUP reload needs to know about the running
 // configuration: the file it came from, and its resolved routes, to put back
 // if a reload fails.
 type reloader struct {
 	path     string
 	logger   *slog.Logger
+	cfg      *config.Config // the running config, to detect restart-only changes
 	resolved []config.Resolved
 }
 
 // reload re-reads the config file and swaps it into the running server. It
-// either applies the whole new config or leaves the running one untouched.
+// refuses a config that changes a restart-only setting, and otherwise either applies the whole new config or leaves the running one untouched.
 //
 // Everything that can fail without side effects (load, resolve, compile)
 // runs before the route registry is touched. The registry has to hold the new
@@ -230,6 +254,9 @@ func (rl *reloader) reload() error {
 	if err != nil {
 		return fail(err)
 	}
+	if changed := restartOnlyChanges(rl.cfg, cfg); len(changed) > 0 {
+		return fail(fmt.Errorf("config changes %s, which only take effect at startup: restart barbacana to apply them; nothing was reloaded", strings.Join(changed, ", ")))
+	}
 	resolved, err := config.Resolve(cfg)
 	if err != nil {
 		return fail(err)
@@ -239,14 +266,17 @@ func (rl *reloader) reload() error {
 		return fail(err)
 	}
 
-	pipeline.RegisterConfigs(resolved)
+	if err := pipeline.RegisterConfigs(resolved); err != nil {
+		return fail(err)
+	}
 	if err := caddy.Load(caddyJSON, true); err != nil {
-		pipeline.RegisterConfigs(rl.resolved)
+		_ = pipeline.RegisterConfigs(rl.resolved)
 		return fail(err)
 	}
 
 	warnDetectOnly(resolved, rl.logger)
 	rl.resolved = resolved
+	rl.cfg = cfg
 
 	metrics.ConfigReloadTotal.WithLabelValues("success").Inc()
 	metrics.ConfigReloadTimestamp.SetToCurrentTime()

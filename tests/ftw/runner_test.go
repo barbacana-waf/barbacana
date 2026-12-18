@@ -103,7 +103,7 @@ func requireCRSTests(t *testing.T, root string) string {
 // after the parent is killed).
 func buildUpstream(t *testing.T, root string) string {
 	t.Helper()
-	src := filepath.Join(root, "tests", "blackbox", "upstream", "main.go")
+	src := filepath.Join(root, "tests", "blackbox", "upstream")
 	out := filepath.Join(t.TempDir(), "upstream")
 	build := exec.Command("go", "build", "-o", out, src)
 	build.Stderr = os.Stderr

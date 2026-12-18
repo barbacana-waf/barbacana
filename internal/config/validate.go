@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -23,6 +24,7 @@ func validate(c *Config) error {
 	}
 	validateDeploymentMode(c, &errs)
 	validatePorts(c, &errs)
+	validateTrustedProxies(c, &errs)
 	validateDataDir(c.DataDir, usesAutoTLS(c), &errs)
 	// routes_dir is reserved for routes.d/*.yaml loading, which is not
 	// implemented. Accepting it would validate fine and then load none of
@@ -49,13 +51,26 @@ func validate(c *Config) error {
 	validateAuditLog(&c.AuditLog, &errs)
 
 	seenIDs := map[string]bool{}
+	effective := map[string]int{}
 	for i, r := range c.Routes {
 		prefix := fmt.Sprintf("routes[%d]", i)
 		if r.ID != "" {
 			prefix = fmt.Sprintf("route %q", r.ID)
 		}
 		validateRoute(i, r, prefix, allNames, seenIDs, &errs)
+		// Routes that share an effective ID would share one policy. Two
+		// explicit duplicates are already reported by validateRoute.
+		id := EffectiveID(r)
+		if j, dup := effective[id]; dup {
+			if r.ID == "" || c.Routes[j].ID == "" {
+				add(fmt.Sprintf("routes[%d] and routes[%d] both resolve to route id %q; set an explicit id on the routes", j, i, id))
+			}
+		} else {
+			effective[id] = i
+		}
 	}
+
+	validateRouteShadowing(c.Routes, &errs)
 
 	if len(errs) == 0 {
 		return nil
@@ -91,6 +106,18 @@ func validateRoute(i int, r Route, prefix string, allNames map[string]bool, seen
 			}
 			if u.Host == "" {
 				add("upstream: missing host")
+			}
+			if u.User != nil {
+				add("upstream: user info is not allowed")
+			}
+			if u.Path != "" && u.Path != "/" {
+				add("upstream: path is not allowed (use rewrite to change the upstream path)")
+			}
+			if u.RawQuery != "" || u.ForceQuery {
+				add("upstream: query is not allowed")
+			}
+			if u.Fragment != "" {
+				add("upstream: fragment is not allowed")
 			}
 		}
 	}
@@ -190,6 +217,7 @@ func validateRateLimit(rl *RateLimitCfg, prefix string, errs *[]string) {
 			add("backend.max_keys must be >= 1")
 		}
 		if rl.Backend.TTL != "" {
+			slog.Warn("rate_limit.backend.ttl is deprecated and ignored: an entry now lives as long as the rate_limit window", "scope", prefix)
 			d, err := time.ParseDuration(rl.Backend.TTL)
 			if err != nil {
 				add(fmt.Sprintf("backend.ttl: %v", err))
@@ -267,6 +295,14 @@ func validateInspection(ins *InspectionCfg, prefix string, errs *[]string) {
 			add(fmt.Sprintf("max_inspect_size: %v", err))
 		} else if v <= 0 || v > 10*1024*1024 {
 			add("max_inspect_size must be > 0 and <= 10MB")
+		}
+	}
+	if ins.MaxResponseInspectSize != "" {
+		v, err := parseByteSize(ins.MaxResponseInspectSize)
+		if err != nil {
+			add(fmt.Sprintf("max_response_inspect_size: %v", err))
+		} else if v <= 0 || v > 10*1024*1024 {
+			add("max_response_inspect_size must be > 0 and <= 10MB")
 		}
 	}
 	if ins.MaxMemoryBuffer != "" {
@@ -746,4 +782,31 @@ func isValidMIME(s string) bool {
 		return false
 	}
 	return parts[0] != "" && parts[1] != ""
+}
+
+// validateTrustedProxies checks each trusted_proxies entry is a CIDR range or
+// a single IP address, and warns when the deployment is plain HTTP behind a
+// load balancer with an IP-keyed rate limit but no trusted proxies: every
+// client would then share the balancer's address.
+func validateTrustedProxies(c *Config, errs *[]string) {
+	for i, p := range c.TrustedProxies {
+		if _, err := netip.ParsePrefix(p); err == nil {
+			continue
+		}
+		if _, err := netip.ParseAddr(p); err == nil {
+			continue
+		}
+		*errs = append(*errs, fmt.Sprintf("trusted_proxies[%d]: %q is not a CIDR range or an IP address", i, p))
+	}
+	if c.Port == 0 || len(c.TrustedProxies) > 0 {
+		return
+	}
+	byIP := func(rl *RateLimitCfg) bool { return rl != nil && rl.Source.Type == ratelimit.SourceTypeIP }
+	use := byIP(c.Global.RateLimit)
+	for _, r := range c.Routes {
+		use = use || byIP(r.RateLimit)
+	}
+	if use {
+		slog.Warn("rate_limit is keyed by IP on a plain-HTTP port and trusted_proxies is empty: behind a load balancer every client shares the balancer's address; set trusted_proxies to the balancer's addresses")
+	}
 }

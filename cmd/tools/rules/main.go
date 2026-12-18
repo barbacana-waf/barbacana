@@ -586,4 +586,3 @@ func extractSecRuleBlocks(content string, wantIDs []int) map[int]string {
 	}
 	return out
 }
-

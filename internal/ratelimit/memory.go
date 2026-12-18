@@ -53,7 +53,11 @@ type MemoryLimiter struct {
 // NewMemoryLimiter creates a MemoryLimiter from a resolved Config.
 func NewMemoryLimiter(cfg Config) (*MemoryLimiter, error) {
 	c := ttlcache.New[string, *entry](
-		ttlcache.WithTTL[string, *entry](cfg.Backend.TTL),
+		// An entry's idle lifetime equals the window: after that long without
+		// a request every timestamp has expired anyway, and expiring sooner
+		// would restore the client's quota inside the window. backend.ttl is
+		// deprecated and ignored.
+		ttlcache.WithTTL[string, *entry](cfg.Window),
 		ttlcache.WithCapacity[string, *entry](uint64(cfg.Backend.MaxKeys)),
 	)
 	return &MemoryLimiter{
@@ -75,7 +79,7 @@ func (l *MemoryLimiter) Allow(ctx context.Context, key string) (bool, error) {
 	item := l.cache.Get(key)
 	var e *entry
 	if item == nil {
-		e = &entry{timestamps: make([]time.Time, 0, l.requests)}
+		e = &entry{}
 		l.cache.Set(key, e, ttlcache.DefaultTTL)
 	} else {
 		e = item.Value()

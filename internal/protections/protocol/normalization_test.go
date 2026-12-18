@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/barbacana-waf/barbacana/internal/protections"
@@ -88,6 +89,50 @@ func TestPathNormalization(t *testing.T) {
 			if r.URL.Path != originalPath {
 				t.Errorf("r.URL.Path was mutated (%q → %q); normalization is inspection-only",
 					originalPath, r.URL.Path)
+			}
+		})
+	}
+}
+
+// A `..` segment in the decoded path is blocked; the canonical form is
+// still written to the inspection path first.
+func TestPathNormalizationBlocksDotDot(t *testing.T) {
+	cases := []struct {
+		target string
+		block  bool
+	}{
+		{"/a/../b", true},
+		{"/../etc/passwd", true},
+		{"/a/%2e%2e/b", true},
+		{"/a/%2E%2e/b", true},
+		{"/a/..", true},
+		{"/a\\..\\b", true},
+		{"/a/..\\b", true},
+		{"/a/%5c..%5cb", true},
+		{"/a/..b/c", false},
+		{"/a/.../b", false},
+		{"/file..txt", false},
+		{"/a/./b", false},
+		{"/a/b..", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.target, func(t *testing.T) {
+			r := httptest.NewRequest("GET", tc.target, nil)
+			orig := r.URL.Path
+			ip := protections.NewInspectionPath(r)
+			ctx := protections.WithInspectionPath(context.Background(), ip)
+			d := PathNorm{}.Evaluate(ctx, r)
+			if d.Block != tc.block {
+				t.Fatalf("block = %v, want %v (%+v)", d.Block, tc.block, d)
+			}
+			if tc.block && d.Protection != PathNormalization {
+				t.Errorf("protection = %q", d.Protection)
+			}
+			if tc.block && strings.Contains(ip.Path, "..") {
+				t.Errorf("inspection path not canonical: %q", ip.Path)
+			}
+			if r.URL.Path != orig {
+				t.Errorf("r.URL.Path mutated")
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -78,13 +79,28 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		routes = append(routes, cr)
 	}
 
+	// Terminal route: a request that matched no route gets 404. It has no
+	// matcher, so Caddy's automatic HTTP->HTTPS redirect routes, which it
+	// inserts after the last route with a host matcher, still come before it.
+	routes = append(routes, map[string]any{
+		"handle": []map[string]any{{
+			"handler":     "static_response",
+			"status_code": 404,
+			"headers":     map[string][]string{"Content-Type": {"application/json"}},
+			"body":        `{"error":"not found"}`,
+		}},
+	})
+
 	var listen []string
 	if mode3 {
 		listen = []string{":" + strconv.Itoa(c.Port)}
 	} else {
-		// Modes 1 and 2 both use automatic HTTPS on the standard ports;
-		// Caddy handles the :80 → :443 redirect itself.
-		listen = []string{":443", ":80"}
+		// Modes 1 and 2 use automatic HTTPS. Listen on :443 only: Caddy then
+		// builds its own server on :80 for the redirects and ACME challenges.
+		// Listening on :80 here too would put plaintext requests through the
+		// routes, because Caddy inserts its redirects after the last route
+		// that has a host matcher.
+		listen = []string{":443"}
 	}
 
 	server := map[string]any{
@@ -98,21 +114,37 @@ func proxyServer(c *Config, resolved []Resolved) map[string]any {
 		server["automatic_https"] = map[string]any{"disable": true}
 	}
 
+	// Behind a load balancer: trust X-Forwarded-For from these peers. Caddy
+	// then computes the client IP from it and reverse_proxy forwards it.
+	// Strict mode reads the header right to left and takes the first address
+	// that is not a trusted proxy. The default takes the leftmost value, which
+	// is whatever the client put there before the balancer appended to it.
+	if len(c.TrustedProxies) > 0 {
+		server["trusted_proxies"] = map[string]any{
+			"source": "static",
+			"ranges": c.TrustedProxies,
+		}
+		server["trusted_proxies_strict"] = 1
+	}
+
 	// Slow-request protection: header read timeout.
 	if c.Global.Protocol.SlowRequestHeaderTimeout != "" {
 		server["read_header_timeout"] = c.Global.Protocol.SlowRequestHeaderTimeout
 	}
 
-	// HTTP/2 hardening.
-	if c.Global.Protocol.HTTP2MaxConcurrentStreams != nil ||
-		c.Global.Protocol.HTTP2MaxDecodedHeaderBytes != nil {
-		h2 := map[string]any{}
-		if c.Global.Protocol.HTTP2MaxConcurrentStreams != nil {
-			h2["max_concurrent_streams"] = *c.Global.Protocol.HTTP2MaxConcurrentStreams
-		}
-		if c.Global.Protocol.HTTP2MaxDecodedHeaderBytes != nil {
-			h2["max_header_list_size"] = *c.Global.Protocol.HTTP2MaxDecodedHeaderBytes
-		}
+	// Slow request bodies: Caddy already cuts a body that stalls for its
+	// read_idle_timeout (1m by default); read_min_rate also cuts one whose
+	// average rate since the start of the read is below this. 0 disables it.
+	if v := c.Global.Protocol.SlowRequestMinRateBPS; v != nil && *v > 0 {
+		server["read_min_rate"] = *v
+	}
+
+	// Protocols: the auto-TLS modes keep Caddy's default list (HTTP/1.1,
+	// HTTP/2 and HTTP/3). Plain-HTTP mode sits behind a load balancer and
+	// also accepts cleartext HTTP/2. Caddy has no setting for the HTTP/2
+	// stream, header-list or CONTINUATION limits, so the http2_* keys are
+	// deprecated and not compiled (see warnDeprecatedProtocolKeys).
+	if mode3 {
 		server["protocols"] = []string{"h1", "h2", "h2c"}
 	}
 
@@ -165,7 +197,30 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 		"route_id": routeID,
 	})
 
-	upstream := map[string]any{"dial": u.Host}
+	// The scheme decides TLS and the default port. https upstreams are
+	// dialled with TLS and normal certificate verification; there is no
+	// option to skip verification.
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	upstream := map[string]any{"dial": net.JoinHostPort(u.Hostname(), port)}
+	transport := map[string]any{
+		"protocol":    "http",
+		"compression": false,
+	}
+	// upstream_timeout bounds connecting and waiting for the response
+	// headers. It does not bound the response body.
+	if r.UpstreamTimeout != "" {
+		transport["dial_timeout"] = r.UpstreamTimeout
+		transport["response_header_timeout"] = r.UpstreamTimeout
+	}
+	if u.Scheme == "https" {
+		transport["tls"] = map[string]any{}
+	}
 	proxy := map[string]any{
 		"handler":   "reverse_proxy",
 		"upstreams": []map[string]any{upstream},
@@ -177,10 +232,7 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 		// then receives a compressed body it never asked for.
 		// Caddy's `compression: false` maps to DisableCompression=true
 		// and prevents that injection.
-		"transport": map[string]any{
-			"protocol":    "http",
-			"compression": false,
-		},
+		"transport": transport,
 	}
 	handle = append(handle, proxy)
 

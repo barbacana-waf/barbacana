@@ -1,0 +1,4 @@
+# Protects: an https upstream without a port is valid.
+version: v1beta1
+routes:
+  - upstream: https://app.example.com

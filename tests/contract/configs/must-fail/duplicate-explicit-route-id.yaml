@@ -1,0 +1,11 @@
+# expect-error: duplicate route id
+version: v1beta1
+routes:
+  - id: same
+    match:
+      paths: ["/a/*"]
+    upstream: http://a:8000
+  - id: same
+    match:
+      paths: ["/b/*"]
+    upstream: http://b:8000

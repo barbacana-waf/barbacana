@@ -19,17 +19,17 @@ var injectionDefaults = map[string]struct {
 	Header  string
 	Default string
 }{
-	"response-headers-add-hsts":              {"Strict-Transport-Security", "max-age=63072000; includeSubDomains"},
-	"response-headers-add-csp":               {"Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"},
-	"response-headers-add-frame-options":     {"X-Frame-Options", "DENY"},
-	"response-headers-add-nosniff":           {"X-Content-Type-Options", "nosniff"},
-	"response-headers-add-referrer-policy":   {"Referrer-Policy", "strict-origin-when-cross-origin"},
-	"response-headers-add-dns-prefetch":      {"X-DNS-Prefetch-Control", "off"},
-	"response-headers-add-coop":              {"Cross-Origin-Opener-Policy", "same-origin"},
-	"response-headers-add-coep":              {"Cross-Origin-Embedder-Policy", "unsafe-none"},
-	"response-headers-add-corp":              {"Cross-Origin-Resource-Policy", "same-origin"},
+	"response-headers-add-hsts":               {"Strict-Transport-Security", "max-age=63072000; includeSubDomains"},
+	"response-headers-add-csp":                {"Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"},
+	"response-headers-add-frame-options":      {"X-Frame-Options", "DENY"},
+	"response-headers-add-nosniff":            {"X-Content-Type-Options", "nosniff"},
+	"response-headers-add-referrer-policy":    {"Referrer-Policy", "strict-origin-when-cross-origin"},
+	"response-headers-add-dns-prefetch":       {"X-DNS-Prefetch-Control", "off"},
+	"response-headers-add-coop":               {"Cross-Origin-Opener-Policy", "same-origin"},
+	"response-headers-add-coep":               {"Cross-Origin-Embedder-Policy", "unsafe-none"},
+	"response-headers-add-corp":               {"Cross-Origin-Resource-Policy", "same-origin"},
 	"response-headers-add-permissions-policy": {"Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()"},
-	"response-headers-add-cache-control":     {"Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"},
+	"response-headers-add-cache-control":      {"Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"},
 }
 
 // Stripping header canonical names → HTTP headers to strip.
@@ -101,4 +101,3 @@ func (s *Stripper) StripHeaders(w http.ResponseWriter, disabled map[string]bool)
 		w.Header().Del(h)
 	}
 }
-

@@ -47,13 +47,25 @@ type Engine struct {
 	// maxInspect is inspection.max_inspect_size. A request body longer than
 	// this does not fit the inspection window; see fitToWindow.
 	maxInspect int64
+
+	// inspectsResponses is true when at least one response-phase leaf is
+	// enabled for the route; see InspectsResponses.
+	inspectsResponses bool
 }
 
 // Canonical names the engine raises itself, outside any CRS rule.
 const (
 	maxInspectSizeLeaf       = "resource-limits-max-inspection-size"
 	php2shellPartHeadersLeaf = "php-php2shell-part-headers"
+	malformedBodyLeaf        = "http-compliance-malformed-body"
+	// malformedBodyRule is the rule behind malformedBodyLeaf (barbacana_bodyparser.go).
+	malformedBodyRule = 213003
 )
+
+// ruleRemover is the per-transaction rule switch Coraza's transaction has but
+// types.Transaction does not declare. TestTransactionRemovesRules holds the
+// assertion to account.
+type ruleRemover interface{ RemoveRuleByID(id int) }
 
 // NewEngine creates a Coraza WAF for a resolved route. It loads the embedded
 // CRS rules and removes rules corresponding to disabled sub-protections.
@@ -83,11 +95,8 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 		WithRequestBodyLimit(int(route.Inspection.MaxInspectSize) + 1).
 		WithRequestBodyInMemoryLimit(int(route.Inspection.MaxMemoryBuffer)).
 		WithResponseBodyAccess().
-		WithResponseBodyLimit(int(route.Inspection.MaxInspectSize)).
-		WithResponseBodyMimeTypes([]string{
-			"text/plain", "text/html", "text/css", "text/javascript",
-			"application/json", "application/xml", "application/javascript",
-		})
+		WithResponseBodyLimit(int(route.Inspection.MaxResponseInspectSize)).
+		WithResponseBodyMimeTypes(ResponseMimeTypes)
 
 	// Load crs-setup.conf from embedded FS as a string directive.
 	setupData, err := FS.ReadFile("crs-setup.conf")
@@ -225,6 +234,9 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 	// disabled. Either way it should inspect what fits and stop there; its
 	// default, Reject, would surface as an anonymous block.
 	cfg = cfg.WithDirectives("SecRequestBodyLimitAction ProcessPartial")
+	// Likewise for responses: the pipeline hands Coraza at most the window,
+	// and a body of exactly the limit must not be rejected as over it.
+	cfg = cfg.WithDirectives("SecResponseBodyLimitAction ProcessPartial")
 
 	// Set engine mode.
 	detectOnly := route.Mode == config.ModeDetect
@@ -242,13 +254,22 @@ func NewEngine(route config.Resolved) (*Engine, error) {
 	// Count loaded rules for observability.
 	metrics.CRSRulesLoadedTotal.Set(float64(len(ruleFiles)))
 
+	inspectsResponses := false
+	for _, leaf := range ResponseLeaves() {
+		if !route.Disable[leaf] {
+			inspectsResponses = true
+			break
+		}
+	}
+
 	return &Engine{
-		waf:        waf,
-		disabled:   route.Disable,
-		routeID:    route.ID,
-		detectOnly: detectOnly,
-		timeout:    route.Inspection.EvaluationTimeout,
-		maxInspect: route.Inspection.MaxInspectSize,
+		inspectsResponses: inspectsResponses,
+		waf:               waf,
+		disabled:          route.Disable,
+		routeID:           route.ID,
+		detectOnly:        detectOnly,
+		timeout:           route.Inspection.EvaluationTimeout,
+		maxInspect:        route.Inspection.MaxInspectSize,
 	}, nil
 }
 
@@ -317,6 +338,17 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 	// (unit tests), BuildInspectionURL falls back to r.URL.String().
 	tx.ProcessURI(protections.BuildInspectionURL(ctx, r), r.Method, r.Proto)
 
+	// A body cut at max_body_size (protections.BodyCut) ends where the read
+	// stopped, so a JSON, XML or multipart parser fails at the cut and rule
+	// 213003 would call it malformed. The rule already makes that exception
+	// for Coraza's own window cut (INBOUND_DATA_ERROR); this is the same
+	// exception for the pipeline's cut.
+	if protections.BodyCut(ctx) {
+		if rr, ok := tx.(ruleRemover); ok {
+			rr.RemoveRuleByID(malformedBodyRule)
+		}
+	}
+
 	// Feed any synthetic ARGS produced by upstream stages (e.g. the
 	// base64-decoding stage). Each pair is added to the universal
 	// ARGS / ARGS_NAMES collections plus its surface-specific
@@ -373,14 +405,20 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 			// changes how CRS 920180/920181 reason about smuggling.
 			body, err = io.ReadAll(r.Body)
 		}
-		// Put back what was read. Usually the pipeline holds its own copy
-		// and restores r.Body itself, but not always: when buffering the
-		// body failed it hands us the only remaining copy, and reading it
-		// here would otherwise empty the request before it reaches the
-		// upstream. Evaluate inspects; it does not consume.
+		if err != nil {
+			// An unreadable body cannot be inspected; never evaluate the
+			// rest of the request as if it had none.
+			return EvaluationResult{Decisions: []protections.Decision{{
+				Block:      true,
+				Protection: malformedBodyLeaf,
+				Reason:     "request body could not be read",
+				Status:     http.StatusBadRequest,
+			}}}
+		}
+		// Put back what was read: Evaluate inspects; it does not consume.
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		if err == nil && len(body) > 0 {
-			inspect, decisions, blockNow := e.fitToWindow(r.Header.Get("Content-Type"), body)
+		if len(body) > 0 {
+			inspect, decisions, blockNow := e.fitToWindow(r.Header.Get("Content-Type"), body, protections.BodyCut(ctx))
 			oversize = decisions
 			if blockNow {
 				return EvaluationResult{Decisions: oversize}
@@ -397,6 +435,11 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 		return withOversize(oversize, e.buildResult(it, tx))
 	}
 
+	// Coraza cannot be interrupted, so evaluation_timeout is a measured
+	// budget. An overrun found here is counted; the verdict is already known
+	// and is not changed by it.
+	e.countOverrun(ctx)
+
 	// Collect all matched rules even without interruption (for detect-only).
 	// block=false because CRS did not actually interrupt the request.
 	decisions := e.matchedRulesToDecisions(tx, false)
@@ -404,6 +447,13 @@ func (e *Engine) Evaluate(ctx context.Context, r *http.Request) EvaluationResult
 		Decisions:    decisions,
 		AnomalyScore: e.computeAnomalyScore(tx),
 	})
+}
+
+// countOverrun counts an evaluation that ran past its deadline.
+func (e *Engine) countOverrun(ctx context.Context) {
+	if ctx.Err() != nil {
+		metrics.EvaluationTimeoutTotal.WithLabelValues(e.routeID).Inc()
+	}
 }
 
 // withOversize puts the decisions about an oversized body ahead of the rules'.
@@ -429,7 +479,7 @@ func withOversize(oversize []protections.Decision, res EvaluationResult) Evaluat
 //
 // blockNow is true when the request should be answered without evaluating
 // anything further.
-func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, decisions []protections.Decision, blockNow bool) {
+func (e *Engine) fitToWindow(contentType string, body []byte, cut bool) (inspect []byte, decisions []protections.Decision, blockNow bool) {
 	limit := int(e.maxInspect)
 	if len(body) <= limit {
 		return body, nil, false
@@ -440,7 +490,7 @@ func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, d
 		// maxOut is limit, not limit+1: a projection that fits must satisfy the
 		// same len <= max_inspect_size as any other body, or Coraza (limit+1,
 		// triggered at >=) would cut its last byte.
-		proj, truncated, err := projectMultipart(body, boundary, limit)
+		proj, truncated, err := projectMultipart(body, boundary, limit, cut)
 		switch {
 		case err == nil && !truncated:
 			return proj, nil, false
@@ -471,6 +521,20 @@ func (e *Engine) fitToWindow(contentType string, body []byte) (inspect []byte, d
 		Reason:     fmt.Sprintf("request body exceeds max_inspect_size (%d bytes)", limit),
 	}
 	return inspect, append(decisions, d), !e.detectOnly
+}
+
+// InspectionBody returns the bytes of a request body that Coraza reads: the
+// body itself when it fits max_inspect_size, otherwise the multipart
+// projection (file contents dropped) or the first max_inspect_size bytes. Other
+// stages that scan body content use it so their work stays inside the same
+// window. It returns nil when the body would be answered without evaluation.
+// cut is protections.BodyCut for the request.
+func (e *Engine) InspectionBody(contentType string, body []byte, cut bool) []byte {
+	inspect, _, _ := e.fitToWindow(contentType, body, cut)
+	if limit := int(e.maxInspect); len(inspect) > limit {
+		inspect = inspect[:limit]
+	}
+	return inspect
 }
 
 // EvaluateResponse runs response-phase CRS rules (phase 3 — response
@@ -539,7 +603,9 @@ func (e *Engine) EvaluateResponse(ctx context.Context, r *http.Request, statusCo
 			slog.DebugContext(ctx, "coraza write response body error", "err", err.Error())
 		}
 	}
-	if it, err := tx.ProcessResponseBody(); err == nil && it != nil {
+	it, err := tx.ProcessResponseBody()
+	e.countOverrun(ctx) // counted only; see Evaluate
+	if err == nil && it != nil {
 		return e.buildResult(it, tx)
 	}
 
@@ -694,14 +760,20 @@ func buildSetupDirectives(route config.Resolved) (string, error) {
 
 	// Wire accept.methods → CRS tx.allowed_methods. Otherwise
 	// REQUEST-901-INITIALIZATION.conf falls back to CRS's own default of
-	// "GET HEAD POST OPTIONS", and rule 911100 blocks every PUT/PATCH/
+	// "|GET| |HEAD| |POST| |OPTIONS|", and rule 911100 blocks every PUT/PATCH/
 	// DELETE at PL1 with a critical-severity anomaly score. Barbacana's
 	// accept.methods already validates the client's method at the
 	// request layer; the CRS variable has to mirror it so method
 	// enforcement there is consistent with the route's public contract.
-	if methods := strings.Join(route.Accept.Methods, " "); methods != "" {
+	// CRS 4.31 matches the method as an exact `|METHOD|` token, so every
+	// entry is wrapped in pipes.
+	if len(route.Accept.Methods) > 0 {
+		methods := make([]string, len(route.Accept.Methods))
+		for i, m := range route.Accept.Methods {
+			methods[i] = "|" + strings.ToUpper(m) + "|"
+		}
 		fmt.Fprintf(&sb, "SecAction \"id:900200,phase:1,pass,nolog,setvar:'tx.allowed_methods=%s'\"\n",
-			strings.ToUpper(methods))
+			strings.Join(methods, " "))
 	}
 
 	// Pre-set restricted_headers_basic. Rule 901165 in

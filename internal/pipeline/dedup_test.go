@@ -16,10 +16,12 @@ type stubProtection struct {
 	cwe  string
 }
 
-func (s stubProtection) Name() string                                                      { return s.name }
-func (s stubProtection) Category() string                                                  { return "" }
-func (s stubProtection) CWE() string                                                       { return s.cwe }
-func (s stubProtection) Evaluate(_ context.Context, _ *http.Request) protections.Decision { return protections.Allow() }
+func (s stubProtection) Name() string     { return s.name }
+func (s stubProtection) Category() string { return "" }
+func (s stubProtection) CWE() string      { return s.cwe }
+func (s stubProtection) Evaluate(_ context.Context, _ *http.Request) protections.Decision {
+	return protections.Allow()
+}
 
 // TestNativeAndCrsDedup pins the auditCollector dedupe property for the
 // merger map at .planning/protection_taxonomy_proposal.md §976-985.
@@ -37,10 +39,10 @@ func (s stubProtection) Evaluate(_ context.Context, _ *http.Request) protections
 // second call would re-append. We verify the post-state directly.
 func TestNativeAndCrsDedup(t *testing.T) {
 	cases := []struct {
-		name        string
-		leaf        string
-		nativeCWE   string
-		crsRules    []int
+		name      string
+		leaf      string
+		nativeCWE string
+		crsRules  []int
 	}{
 		{
 			name:      "request-smuggling",

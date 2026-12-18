@@ -1,11 +1,11 @@
 # All pinned third-party versions come from a single file.
 include versions.mk
 
-.PHONY: help build test test-integration test-minimal test-blackbox test-ratelimit test-e2e test-ftw test-gotestwaf image-test lint vet tidy \
+.PHONY: help build test test-integration test-minimal test-blackbox test-matrix test-matrix-fast test-matrix-switchoff matrix-baseline test-ratelimit test-e2e test-ftw test-gotestwaf image-test lint vet tidy \
         rules rules-clean \
         image image-publish sbom sign attest verify verify-attestation scan scan-deps govulncheck \
         validate render-config run clean \
-        tools tools-security simulate-ci
+        tools tools-security simulate-ci check
 
 # BARBACANA_VERSION comes from versions.mk. Override only for local smoke tests.
 VERSION ?= $(BARBACANA_VERSION)
@@ -118,10 +118,25 @@ test-blackbox: build ## Run black-box functional tests with Hurl (SCENARIO=name 
 	@command -v hurl >/dev/null || { echo "hurl not installed — see https://hurl.dev"; exit 1; }
 	@summary=$$(mktemp); trap 'rm -f $$summary' EXIT; \
 	 BLACKBOX_SUMMARY_FILE=$$summary \
-	   go test -tags=blackbox ./tests/blackbox/ -count=1 $(if $(VERBOSE),-v) $(if $(SCENARIO),-run TestBlackbox/$(SCENARIO)); \
+	   go test -tags=blackbox ./tests/blackbox/ -count=1 $(if $(VERBOSE),-v) $(if $(SCENARIO),-run "(TestBlackbox|TestRaw)/$(SCENARIO)"); \
 	 rc=$$?; \
 	 [ -s $$summary ] && cat $$summary; \
 	 exit $$rc
+
+MATRIX_PKG := ./tests/matrix/
+
+test-matrix: build ## Run the protection matrix (every payload row, every disguise, harmless rows); a few minutes at most; VERBOSE=1 for every case
+	go test -tags matrix $(MATRIX_PKG) -run 'TestMatrix$$' -count=1 -timeout 30m $(if $(VERBOSE),-v)
+
+test-matrix-fast: build ## Run the fast subset of the protection matrix (about 10 s); see docs/design/matrix-tests.md
+	MATRIX_FAST=1 go test -tags matrix $(MATRIX_PKG) -run 'TestMatrix$$' -count=1 -timeout 10m $(if $(VERBOSE),-v)
+
+test-matrix-switchoff: build ## Slow weekly check: every payload row against a route with its own leaf disabled
+	MATRIX_SWITCHOFF=1 go test -tags matrix $(MATRIX_PKG) -run 'TestSwitchOff$$' -count=1 -timeout 60m -v
+
+matrix-baseline: build ## Rewrite tests/matrix/baseline.json from a full run and a switch-off run. Raising a number needs maintainer approval
+	go test -tags matrix $(MATRIX_PKG) -run 'TestMatrix$$' -count=1 -timeout 30m -update
+	MATRIX_SWITCHOFF=1 go test -tags matrix $(MATRIX_PKG) -run 'TestSwitchOff$$' -count=1 -timeout 60m -update
 
 test-ratelimit: build ## Rate-limit e2e tests: timing, window reset, concurrency, header keying
 	BBPATH=$(CURDIR)/barbacana go test -tags=ratelimit -race ./tests/ratelimit/ -count=1 -timeout=60s $(if $(VERBOSE),-v)
@@ -271,6 +286,9 @@ render-config: build ## Print compiled Caddy JSON for CFG (default: configs/exam
 
 run: build ## Run locally with the example config
 	./barbacana --config configs/example.yaml
+
+check: ## Fast local checks (preflight, fmt, vet, tests, build, black-box, protection matrix, lint); summary in .cache/verify/summary.json
+	./scripts/verify.sh
 
 ## Run all CI checks locally (no image, no publish)
 simulate-ci: rules lint vet tidy test build test-integration test-blackbox test-ratelimit scan-deps govulncheck

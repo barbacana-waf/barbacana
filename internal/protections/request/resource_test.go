@@ -2,16 +2,19 @@ package request
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"io"
 	"net/http/httptest"
-	"strings"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/barbacana-waf/barbacana/internal/config"
+	"github.com/barbacana-waf/barbacana/internal/protections"
 )
 
 func resourceCfg() config.Resolved {
@@ -20,9 +23,9 @@ func resourceCfg() config.Resolved {
 		Disable: map[string]bool{},
 		Inspection: config.ResolvedInspection{
 			DecompressionRatioLimit: 100,
-			MaxMemoryBuffer:        1024, // 1KB
-			MaxInspectSize:         128 * 1024,
-			EvaluationTimeout:      50 * time.Millisecond,
+			MaxMemoryBuffer:         1024, // 1KB
+			MaxInspectSize:          128 * 1024,
+			EvaluationTimeout:       50 * time.Millisecond,
 		},
 	}
 }
@@ -162,4 +165,48 @@ func TestDecompressionNoEncoding(t *testing.T) {
 
 func init() {
 	_ = io.Discard // ensure io import compiles
+}
+
+func deflateBody(t *testing.T, zlibWrapped bool, n int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var w io.WriteCloser
+	if zlibWrapped {
+		w, _ = zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	} else {
+		w, _ = flate.NewWriter(&buf, flate.BestCompression)
+	}
+	_, _ = w.Write(bytes.Repeat([]byte("A"), n))
+	_ = w.Close()
+	return buf.Bytes()
+}
+
+func checkDeflate(body []byte) protections.Decision {
+	cfg := resourceCfg() // ratio limit 100
+	r := httptest.NewRequest("POST", "/", bytes.NewReader(body))
+	r.Header.Set("Content-Encoding", "deflate")
+	r.ContentLength = int64(len(body))
+	return NewResourceValidator(cfg).CheckDecompression(context.Background(), r)
+}
+
+func TestDecompressionZlibBombBlocked(t *testing.T) {
+	if d := checkDeflate(deflateBody(t, true, 1<<20)); !d.Block || d.Protection != DecompressionRatioLimit {
+		t.Errorf("zlib-wrapped bomb should be blocked, got %+v", d)
+	}
+}
+
+func TestDecompressionRawDeflateBombBlocked(t *testing.T) {
+	if d := checkDeflate(deflateBody(t, false, 1<<20)); !d.Block || d.Protection != DecompressionRatioLimit {
+		t.Errorf("raw-deflate bomb should be blocked, got %+v", d)
+	}
+}
+
+func TestDecompressionZlibUnderRatioPasses(t *testing.T) {
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	_, _ = w.Write([]byte("a small, ordinary payload that does not compress much at all 0123456789"))
+	_ = w.Close()
+	if d := checkDeflate(buf.Bytes()); d.Block {
+		t.Errorf("should pass, got %+v", d)
+	}
 }

@@ -1,0 +1,22 @@
+version: v1beta1
+port: 18080
+
+# The client connects from loopback (IPv4 or IPv6, depending on how
+# "localhost" resolves), so both loopback addresses are trusted proxies.
+trusted_proxies:
+  - 127.0.0.1/32
+  - ::1/128
+
+global:
+  mode: blocking
+
+routes:
+  - id: limited
+    match:
+      paths: ["/api/*"]
+    upstream: http://localhost:19000
+    rate_limit:
+      requests: 3
+      window: 1h
+      source:
+        type: ip

@@ -1,0 +1,4 @@
+version: v1beta1
+
+routes:
+  - upstream: http://app:8000
