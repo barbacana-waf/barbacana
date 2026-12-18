@@ -51,12 +51,32 @@ func TestXMLBodiesParseAsXML(t *testing.T) {
 		{"+xml suffix", "POST", "application/atom+xml", `<?xml version="1.0"?><feed><title>x</title></feed>`},
 		{"soap+xml", "POST", "application/soap+xml", `<?xml version="1.0"?><e><b>x</b></e>`},
 		{"upper-case content type", "POST", "Application/XML", `<?xml version="1.0"?><a>x</a>`},
-		{"HTML entity in text", "POST", "application/xml", `<a>hello&nbsp;world</a>`},
+		{"predefined entities", "POST", "application/xml", `<a>a &lt; b &amp;&amp; c &gt; d &quot;e&quot; &apos;f&apos;</a>`},
+		{"character references", "POST", "application/xml", `<a>hello&#160;world&#xA0;!</a>`},
 		{"empty body", "PROPFIND", "application/xml", ``},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if blocked := bodyResult(t, bodyRoute(), tt.method, tt.contentType, tt.body); len(blocked) > 0 {
 				t.Errorf("clean XML blocked by %v", blocked)
+			}
+		})
+	}
+}
+
+// An entity reference that is neither one of XML's five predefined entities
+// nor a character reference, with no DTD declaring it, makes the document not
+// well-formed (XML 1.0, WFC: Entity Declared). The rule engine refuses such a
+// body instead of reading the reference as text, so the WAF and a strict XML
+// parser behind it cannot disagree about what the body says.
+func TestXMLUndeclaredEntityIsMalformed(t *testing.T) {
+	for _, body := range []string{
+		`<a>hello&nbsp;world</a>`,
+		`<?xml version="1.0"?><a><b>x&copy;y</b></a>`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			blocked := bodyResult(t, bodyRoute(), "POST", "application/xml", body)
+			if len(blocked) != 1 || blocked[0] != "http-compliance-malformed-body" {
+				t.Errorf("blocked by %v, want [http-compliance-malformed-body]", blocked)
 			}
 		})
 	}

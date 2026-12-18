@@ -760,14 +760,20 @@ func buildSetupDirectives(route config.Resolved) (string, error) {
 
 	// Wire accept.methods → CRS tx.allowed_methods. Otherwise
 	// REQUEST-901-INITIALIZATION.conf falls back to CRS's own default of
-	// "GET HEAD POST OPTIONS", and rule 911100 blocks every PUT/PATCH/
+	// "|GET| |HEAD| |POST| |OPTIONS|", and rule 911100 blocks every PUT/PATCH/
 	// DELETE at PL1 with a critical-severity anomaly score. Barbacana's
 	// accept.methods already validates the client's method at the
 	// request layer; the CRS variable has to mirror it so method
 	// enforcement there is consistent with the route's public contract.
-	if methods := strings.Join(route.Accept.Methods, " "); methods != "" {
+	// CRS 4.31 matches the method as an exact `|METHOD|` token, so every
+	// entry is wrapped in pipes.
+	if len(route.Accept.Methods) > 0 {
+		methods := make([]string, len(route.Accept.Methods))
+		for i, m := range route.Accept.Methods {
+			methods[i] = "|" + strings.ToUpper(m) + "|"
+		}
 		fmt.Fprintf(&sb, "SecAction \"id:900200,phase:1,pass,nolog,setvar:'tx.allowed_methods=%s'\"\n",
-			strings.ToUpper(methods))
+			strings.Join(methods, " "))
 	}
 
 	// Pre-set restricted_headers_basic. Rule 901165 in

@@ -46,7 +46,7 @@ func TestBuildSetupDirectivesWiresAllowedMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildSetupDirectives: %v", err)
 	}
-	want := "setvar:'tx.allowed_methods=GET POST PUT PATCH DELETE HEAD OPTIONS'"
+	want := "setvar:'tx.allowed_methods=|GET| |POST| |PUT| |PATCH| |DELETE| |HEAD| |OPTIONS|'"
 	if !strings.Contains(got, want) {
 		t.Errorf("setup directives missing %q\n--- got ---\n%s", want, got)
 	}

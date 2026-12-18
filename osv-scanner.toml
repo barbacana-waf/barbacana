@@ -4,35 +4,3 @@
 # Each entry must be an advisory that has been investigated and consciously
 # accepted — not silenced. Record the reason so the exception can be
 # re-evaluated when the dependency graph changes.
-
-# go-jose v3: GHSA-mgcc-cww5-fp2q (DoS parsing JWKs with RSA keys),
-# GHSA-4w3g-jfj2-cw2q (panic in CBC-HMAC), GHSA-vvm8-gf78-28g4 (panics in
-# JSON parsing). Same dependency path and reasoning for all three.
-[[IgnoredVulns]]
-id = "GHSA-mgcc-cww5-fp2q"
-reason = """
-No fixed version: go-jose/v3 v3.0.5 is the last v3 release and the
-advisory covers all of v3. It is linked only through main.go's
-`caddy/v2/modules/standard` -> `modules/caddypki` ->
-`smallstep/certificates/authority` -> `go.step.sm/crypto/jose` (`go mod why
--m github.com/go-jose/go-jose/v3`); smallstep/certificates v0.30.2 is the
-latest and still requires v3. The vulnerable parsers handle untrusted input
-only in Caddy's ACME server (`acme_server` handler) and PKI provisioners.
-internal/config/compile.go emits only the rewrite, barbacana and
-reverse_proxy handlers, never a `pki` app or `acme_server`, and the config
-schema has no raw-Caddy passthrough, so no request reaches go-jose v3.
-The ACME client used for automatic HTTPS (certmagic -> mholt/acmez) uses
-go-jose v4, not v3. v4 is pinned at v4.1.8: v4.1.9 does not build with
-smallstep/certificates v0.30.2. Re-evaluate if smallstep moves to v4 (then
-bump), if Barbacana
-ever exposes Caddy's PKI/ACME server, or if modules/standard is replaced
-by an explicit module list that drops caddypki.
-"""
-
-[[IgnoredVulns]]
-id = "GHSA-4w3g-jfj2-cw2q"
-reason = "Same path and reasoning as GHSA-mgcc-cww5-fp2q above: go-jose/v3 has no fix, is pulled in only via caddypki/smallstep, and Barbacana never mounts Caddy's PKI or ACME server."
-
-[[IgnoredVulns]]
-id = "GHSA-vvm8-gf78-28g4"
-reason = "Same path and reasoning as GHSA-mgcc-cww5-fp2q above: go-jose/v3 has no fix, is pulled in only via caddypki/smallstep, and Barbacana never mounts Caddy's PKI or ACME server."

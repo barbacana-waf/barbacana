@@ -7,52 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+Most configurations need no change. Check these:
+
+- Two routes can no longer share an ID, and a route hidden behind an earlier one is an error. `barbacana --validate` tells you which routes to fix.
+- Requests that match no route get 404 instead of an empty 200.
+- Upstream URLs take only scheme, host and port. `https://` upstreams now use TLS.
+- Some malformed request bodies that used to pass are now rejected.
+
 ### Security
 
-- The same attack request could get different answers: with a form or JSON body that repeats a parameter (a harmless value and an attack value) next to another parameter, the rule engine's transformation cache could give a rule the harmless value in place of the attack, and about one request in ten passed. Coraza is pinned to the upstream commit that fixes the cache (`v3.8.2-0.20261015114736-a66ffcfe27a5`, not yet in a release).
-- The base64 decoding stage now reads the values of a urlencoded form after percent-decoding. Before, a base64 value whose `+`, `/` or `=` was percent-encoded, as every standard form encoder does, was cut into pieces and not decoded for inspection. Query values are now decoded in a fixed order, so which values are decoded when the per-request limit is reached no longer varies between identical requests.
-- A request body that cannot be read (for example a chunked body with an invalid chunk-size line) is now rejected with 400 in every mode instead of being forwarded without body inspection, and reported as `http-compliance-malformed-body`. `waf_body_inspection_skipped_total` now counts these rejections.
-- Content-Type is parsed once and classified case-insensitively by every body check, and a request has a body when its framing says so, whatever the method: `Application/XML` no longer skips the XXE guard, a `DELETE` with a body is subject to `accept.content_types`, and an unparseable Content-Type on a request with a body is rejected with 415.
-- A multipart body that does not parse (malformed part, missing boundary or closing boundary) is now blocked under `http-compliance-malformed-body`, natively and by CRS rule 213003, instead of being allowed with the parts after the broken one uninspected.
-- `accept.max_body_size` now caps how much of a body is read, whatever its framing. Before, a declared-length body was read whole into memory in detect_only or with `request-validation-max-body-size` disabled, so one request could exhaust memory. Over the cap, blocking mode refuses with 413 as before. In detect_only or with the leaf disabled the request goes through: its first `max_body_size` bytes are inspected and the rest is streamed to the upstream without being read. This also applies to chunked bodies, which until now were refused with 413 in every mode.
-- The base64 decoding stage now scans only what Coraza inspects (within `max_inspect_size`, multipart file contents excluded), and with `base64-decoding-flood` disabled stops at 1000 decoded values per request, with a warning in the log, instead of having no limit.
-- `global.protocol.slow_request_min_rate_bps` (default 1024, `0` disables) is now applied: it is compiled to the Caddy server's `read_min_rate`, so a request body that averages below that rate is cut off, in addition to Caddy's 1-minute stall timeout. Before, a client could send headers and then drip the body.
+**Request bodies**
 
-- An `https://` upstream is now dialled with TLS and normal certificate verification (before, it was dialled in plaintext), and a URL without a port gets 80 or 443 from its scheme. An upstream URL with user info, a path, a query or a fragment is now a load error.
+- Bodies that can't be read or parsed (broken chunked encoding, malformed multipart, an invalid Content-Type) are rejected instead of passing uninspected.
+- `accept.max_body_size` now limits how much of any body is read, so a single request can't exhaust memory.
+- Percent-encoded base64 values in forms are now decoded and inspected.
+- JSON key limits count keys correctly, and deflate-compressed bodies are checked.
+- With `multipart.allowed_types` set, a file with no recognisable type is rejected.
 
-- OpenAPI violations are now classified by error type instead of message text, and every violation counts: a request is blocked if any violation remains after disabled leaves are removed (reported in the order content type, parameters, body). A method the spec does not declare is now reported as `openapi-method-not-in-spec` (405) instead of `openapi-path-not-in-spec` (404).
+**Requests and routes**
 
-- A route whose OpenAPI spec declares `security` no longer blocks every request as a body mismatch, and a spec with a `servers` entry no longer returns 404 on every path: security requirements are satisfied by a no-op (credentials are not evaluated) and `servers` is ignored for matching.
+- Paths with `..` segments are blocked, including encoded ones.
+- Clients that send the body very slowly are cut off: `slow_request_min_rate_bps` now works.
+- A route's `cors` block now overrides CORS headers sent by the upstream.
+- OpenAPI validation counts every violation, and a method the spec doesn't declare gets 405.
 
-- A request whose decoded path contains a `..` segment (literal, percent-encoded or with backslashes) is now blocked under `local-file-access-dot-dot-paths`; before, the path was only cleaned for inspection and the traversal reached the upstream. `/a/..b/c`, `/a/.../b` and `/file..txt` are not blocked.
+**Dependencies**
 
-- A route with a `cors` block now owns its CORS policy: every `Access-Control-*` header from the upstream is removed before the route's policy is applied (a disallowed origin or a route without credentials no longer inherits the upstream's permissive headers), and `Origin` is added to `Vary` without discarding the upstream's values.
-
-- With `multipart.allowed_types` set, a file part whose Content-Type is missing and cannot be inferred from its filename extension is now rejected under `file-upload-limits-allowed-types` instead of skipping the allowlist.
-
-- JSON key counting now tracks object and array nesting, so only object keys count (before, every string below the top level was counted and the total halved: an object of 1,800 numeric members passed a 1,000-key limit and an array of 2,500 strings was rejected). Analysis stops as soon as the depth or key limit is exceeded, so a document that breaks syntactically after exceeding a limit is rejected for that limit.
-
-- The decompression-ratio check now reads `Content-Encoding: deflate` as zlib (what HTTP specifies), falling back to raw deflate; before, a standard zlib body failed to parse and skipped the check. The catalog now states that compressed request bodies are blocked by default and are not inspected in decompressed form when a route allows them.
+- Coraza v3.8.2, with its security fixes. XML bodies with entities such as `&nbsp;` are now rejected; use `&#160;` instead.
+- Go 1.27.5 and `golang.org/x/net` v0.65.0.
 
 ### Added
 
-- New `inspection.max_response_inspect_size` (default `32KB`, global or per route): how much of each response body the response-phase rules evaluate. It used to be `max_inspect_size` (128KB), which made every HTML or JSON response of 128KB or more cost about 45ms of CPU once such responses stopped being released unexamined. The smaller default brings that to about 12ms; a leak past the first 32KB of a response is not caught unless the window is raised.
+- `trusted_proxies`: behind a load balancer, logs and rate limits use the real client IP.
+- `inspection.max_response_inspect_size` (default 32KB): how much of each response is inspected.
+- Metric `waf_response_inspection_skipped_total`: responses that could not be inspected, by reason.
 
-- Rate limiting hardened: memory now follows the requests actually recorded (a key's first request no longer reserves room for `requests` timestamps), IPv6 clients share one budget per /64, header-sourced keys longer than 64 bytes are stored as a SHA-256 digest, and an entry lives one `window` after its last request so quota is never restored mid-window. `rate_limit.backend.ttl` is deprecated and ignored.
+### Changed
 
-- New top-level `trusted_proxies` (CIDR ranges or IPs). Behind a load balancer, the audit log's source address and the IP rate-limit key are now the client taken from `X-Forwarded-For` when the peer is trusted, and the upstream receives the client's `X-Forwarded-For` instead of the balancer's address; a startup warning flags an IP-keyed rate limit on `port` with no trusted proxies.
+- Rate limiting uses less memory, and IPv6 clients share one limit per /64. `rate_limit.backend.ttl` is ignored.
+- HTTP/3 is served again in the auto-TLS modes. Three `http2_*` settings that never took effect are deprecated.
+- `waf_body_inspection_skipped_total` now counts rejected unreadable bodies.
+- CRS v4.31.0, and all Go modules, tools and CI actions updated.
 
 ### Fixed
 
-- Every route now has a unique effective ID: an explicit `id`, else one generated from its first path, else its first host, else `default`. Two routes that end up with the same ID (for example `/admin/*` and `/admin*`, or two host-only routes) used to silently share one policy; they now fail to load, with a message asking for an explicit `id` on both. Configurations that relied on this no longer load.
-- Route precedence is now documented and enforced as first match in file order. A route that an earlier route shadows (for example `/*` listed before `/admin/*`) now fails to load, naming both routes; before, the earlier route silently took the traffic. A request that matches no route now gets a 404 with a JSON body instead of an empty 200.
-- In the auto-TLS modes (1 and 2) the proxy server now listens on `:443` only. It also listened on `:80`, where Caddy placed its HTTP-to-HTTPS redirects after the last host-matched route, so a plaintext request that matched a route was proxied over HTTP instead of being redirected. Caddy now serves the redirects and ACME challenges from its own `:80` server.
-- A route with every response-phase leaf disabled no longer buffers or evaluates responses, and on other routes only inspectable content types (not `text/event-stream`, downloads or images) are buffered. Event streams and other low-volume streams now reach the client as the upstream sends them; before, nothing arrived until 128 KB had accumulated or the upstream closed.
-- A response larger than the response window (`inspection.max_response_inspect_size`, see Added) is no longer released unexamined: its status, headers and first `max_response_inspect_size` bytes are evaluated before release and a blocking decision replaces it. On routes that inspect responses, the upstream is asked for gzip only (when the client accepts it) and a gzip response is decompressed for evaluation, so a client's `Accept-Encoding` no longer switches body inspection off; a response in any other encoding is evaluated on status and headers. New metric `waf_response_inspection_skipped_total{route,reason}` counts `overflow`, `encoded` and `not_inspectable` responses.
-- An OpenAPI violation in `detect_only` or with `strict: false` is now counted as `fail` in `waf_openapi_validation_total` and audited as `detected`; before, it was counted as `pass` and never audited. A request is now counted in `waf_requests_total` once, after the response phase: a response-phase block no longer adds a second `blocked` count, and a detection found only in the response in `detect_only` is now audited.
-- The auto-TLS modes no longer set the server's protocol list, so HTTP/3 is served again and cleartext HTTP/2 is off there; plain-HTTP mode keeps `h1`, `h2` and `h2c`. `http2_max_concurrent_streams`, `http2_max_continuation_frames` and `http2_max_decoded_header_bytes` never took effect and Caddy cannot enforce them: they are deprecated, still accepted, and warn at startup when set.
-- `routes[].upstream_timeout` is now applied: it bounds connecting to the upstream and waiting for its response headers (not the body); before, a silent upstream was waited on indefinitely. `evaluation_timeout` is now also checked after the request body phase and in the response phase, where an overrun is counted in `waf_evaluation_timeout_total` without blocking.
-- A reload (SIGHUP) that changes `metrics_port`, `health_port`, the `tracing` block or `audit_log.format`, which are read only at startup, now fails as a whole, changes nothing and names the fields that need a restart, instead of logging "config reloaded".
+- Large and compressed responses are inspected instead of skipped.
+- Server-sent events and other streams reach the client right away.
+- In the auto-TLS modes, plain HTTP is redirected to HTTPS instead of proxied.
+- `upstream_timeout` now works.
+- OpenAPI specs that use `security` or `servers` no longer block every request.
+- Metrics count each request once, and detections in `detect_only` are audited.
+- A reload that changes a startup-only setting fails and says a restart is needed.
 
 ## [0.10.2] - 2026-11-15
 
