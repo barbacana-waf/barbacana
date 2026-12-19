@@ -4,3 +4,15 @@
 # Each entry must be an advisory that has been investigated and consciously
 # accepted — not silenced. Record the reason so the exception can be
 # re-evaluated when the dependency graph changes.
+
+[[IgnoredVulns]]
+id = "GHSA-vvm8-gf78-28g4"
+reason = "github.com/go-jose/go-jose/v3 <= 3.0.5 has no fixed release (v3 is end-of-life). It is only listed in the module graph through github.com/caddyserver/caddy/v2 (go.mod requirement); no package built into barbacana, including tests, imports it (go list -deps -test ./... and go mod why -m both confirm), and go.mod does not require it. Caddy and its ACME/PKI code use go-jose/v4 here. Re-evaluate if a dependency starts importing go-jose/v3 or a fixed v3 is published."
+
+[[IgnoredVulns]]
+id = "GHSA-4w3g-jfj2-cw2q"
+reason = "Same module and reasoning as GHSA-vvm8-gf78-28g4: go-jose/v3 has no fix and is not imported by any package in the build."
+
+[[IgnoredVulns]]
+id = "GHSA-mgcc-cww5-fp2q"
+reason = "Same module and reasoning as GHSA-vvm8-gf78-28g4: go-jose/v3 has no fix and is not imported by any package in the build."
