@@ -166,3 +166,25 @@ func TestCORSNilHandlerLeavesUpstreamHeaders(t *testing.T) {
 		t.Error("route without cors block must pass upstream headers through")
 	}
 }
+
+// Responses on a route with a cors block vary by Origin even when no CORS
+// header is set: no Origin, or an origin that is not allowed.
+func TestCORSVaryOriginOnEveryResponse(t *testing.T) {
+	ch := NewCORSHandler(corsCfg([]string{"https://app.example.com"}, false))
+	for name, origin := range map[string]string{"no origin": "", "origin not allowed": "https://evil.example"} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/", nil)
+			if origin != "" {
+				r.Header.Set("Origin", origin)
+			}
+			w := httptest.NewRecorder()
+			ch.SetCORSHeaders(w, r)
+			if w.Header().Get("Access-Control-Allow-Origin") != "" {
+				t.Fatalf("unexpected Access-Control-Allow-Origin")
+			}
+			if got := strings.Join(w.Header().Values("Vary"), ","); got != "Origin" {
+				t.Errorf("Vary = %q, want Origin", got)
+			}
+		})
+	}
+}

@@ -185,7 +185,7 @@ global:
   inspection:
     evaluation_timeout: 50ms         # measured budget for rule evaluation
     max_inspect_size: 128KB          # bytes of non-file body evaluated by rules
-    max_response_inspect_size: 32KB  # bytes of each response body evaluated by rules
+    max_response_inspect_size: 128KB # bytes of each response body evaluated by rules
     max_memory_buffer: 128KB         # spool to disk above this
     decompression_ratio_limit: 100   # reject if uncompressed/compressed > ratio
     json_depth: 20                   # max nesting depth for JSON bodies
@@ -250,7 +250,7 @@ type Global struct {
 | `global.accept.require_host_header` | bool | `true` | — |
 | `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms`. A measured budget, not a hard stop: Coraza cannot be interrupted, so the real bound on evaluation work is input size (`max_inspect_size`). An evaluation that is past the budget after the request-header phase is blocked (`resource-limits-evaluation-timeout`). An overrun found after the request body phase, or in the response phase, only increments `waf_evaluation_timeout_total`: the verdict is already known and is not changed |
 | `global.inspection.max_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB` |
-| `global.inspection.max_response_inspect_size` | byte size | `32KB` | `> 0`, `<= 10MB`. How much of each response body the response-phase rules (data leakage, web shells) evaluate, on routes where one of them is enabled. Separate from `max_inspect_size` because it is paid on every response served: rule evaluation costs roughly 0.4ms of CPU per KB, so the default adds about 12ms to a response of 32KB or more (measured on a 1MB HTML page: 0.9ms → 12ms with one connection), and 128KB would add about 45ms. Bytes past the window are released uninspected (`waf_response_inspection_skipped_total{reason="overflow"}`): a leak further into the body is not caught. Raise it on routes whose error pages or data dumps are larger; disable the response leaves on routes that never need them |
+| `global.inspection.max_response_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB`. How much of each response body the response-phase rules (data leakage, web shells) evaluate, on routes where one of them is enabled. Separate from `max_inspect_size` because it is paid on every response served: rule evaluation costs roughly 0.4ms of CPU per KB, so the default adds about 45ms to a response of 128KB or more (measured on a 1MB HTML page with one connection: 0.9ms uninspected, 12ms with a 32KB window). The default matches what v0.10.2 inspected; lower it on routes where response latency matters more. Bytes past the window are released uninspected (`waf_response_inspection_skipped_total{reason="overflow"}`): a leak further into the body is not caught. Raise it on routes whose error pages or data dumps are larger; disable the response leaves on routes that never need them |
 | `global.inspection.max_memory_buffer` | byte size | `128KB` | `> 0`, `<= 10MB` |
 | `global.inspection.decompression_ratio_limit` | int | `100` | `>= 1` |
 | `global.inspection.json_depth` | int | `20` | `>= 1`, `<= 1000` |
@@ -405,7 +405,7 @@ type RewriteCfg struct {
 | `routes[].error_response.body` | string | — (use default JSON body) | Go `text/template`; only `{{.RequestID}}` and `{{.Timestamp}}` are exposed. Compiled at config-load time — a parse error fails validation. Status code and headers are not configurable; see `architecture.md` §"Error responses" |
 | `routes[].rate_limit` | object | inherit from `global.rate_limit` (or off) | when present, **replaces** the global block — no field-level merging |
 
-The OpenAPI spec's top-level `servers` list is not used: requests are matched on path and method only, whatever hosts or base paths the spec declares. Security requirements in the spec are not evaluated either; Barbacana does not check credentials, so a spec that declares `security` validates like one that does not.
+The scheme and host of each OpenAPI `servers` entry are ignored, since the route's host and upstream come from this config. The base path is kept: with `https://api.example.com/v1` (or `/v1`), an operation at `/things` matches requests to `/v1/things`. The path checked is the one sent upstream, after any `rewrite`. This applies to top-level, per-path and per-operation servers. Security requirements in the spec are not evaluated: Barbacana does not check credentials, so a spec that declares `security` validates like one that does not.
 
 ## The `disable` and `enable` lists
 

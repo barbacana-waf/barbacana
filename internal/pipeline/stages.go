@@ -288,7 +288,17 @@ func (h *Handler) runOpenAPI(ctx context.Context, w http.ResponseWriter, r *http
 	if h.openAPIVal == nil {
 		return stageOutcome{}
 	}
-	d := h.openAPIVal.Validate(ctx, r)
+	// The validator reads the body and sets ContentLength and GetBody from
+	// what it read, which for a body over max_body_size is only the
+	// buffered part. It works on a copy so the request forwarded upstream
+	// keeps the client's body, framing, URL and headers.
+	vr := r.Clone(ctx)
+	vr.GetBody = nil
+	vr.Body = http.NoBody
+	if len(body) > 0 {
+		vr.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	d := h.openAPIVal.Validate(ctx, vr)
 	if !d.Block {
 		metrics.OpenAPIValidationTotal.WithLabelValues(h.resolved.ID, "pass").Inc()
 		return stageOutcome{}
@@ -577,6 +587,12 @@ func (h *Handler) inspectResponse(ctx context.Context, w http.ResponseWriter, r 
 			delete(hdrs, k)
 		}
 		h.writeBlock(w, reqID, code)
+		// On overflow the upstream is still sending, and Caddy does not
+		// flush a fixed-length response by itself: flush so the client
+		// gets the block now, not when the upstream finishes.
+		if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			slog.DebugContext(ctx, "flush block response", "err", err)
+		}
 		return true
 	}
 	return false

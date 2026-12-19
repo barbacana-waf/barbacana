@@ -1,0 +1,29 @@
+openapi: "3.0.0"
+info:
+  title: Defaults
+  version: "1.0"
+paths:
+  /items:
+    post:
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                tag:
+                  type: string
+                  default: none
+      responses:
+        "201":
+          description: Created

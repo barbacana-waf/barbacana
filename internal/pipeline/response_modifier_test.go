@@ -88,6 +88,24 @@ func TestRestrictAcceptEncoding(t *testing.T) {
 	}
 }
 
+// An explicit gzip preference wins over the * wildcard, in either order.
+func TestRestrictAcceptEncodingExplicitGzipBeatsWildcard(t *testing.T) {
+	cases := map[string]string{
+		"gzip;q=0, *;q=1": "",
+		"*, gzip;q=0":     "",
+		"*;q=0, gzip":     "gzip",
+		"*;q=0":           "",
+		"br, *;q=0.5":     "gzip",
+	}
+	for in, want := range cases {
+		h := http.Header{"Accept-Encoding": {in}}
+		restrictAcceptEncoding(h)
+		if got := h.Get("Accept-Encoding"); got != want {
+			t.Errorf("Accept-Encoding %q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestGunzipWindow(t *testing.T) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)

@@ -488,3 +488,25 @@ func TestCompileUpstreamTimeout(t *testing.T) {
 		t.Errorf("default timeouts = %v / %v, want 30s", tr["dial_timeout"], tr["response_header_timeout"])
 	}
 }
+
+// For an https upstream, `upstream_timeout` also bounds the TLS handshake:
+// Caddy applies no handshake timeout unless one is set.
+func TestCompileUpstreamTimeoutBoundsTLSHandshake(t *testing.T) {
+	srv := compiledProxyServer(t, "version: v1beta1\nroutes:\n  - upstream: https://app:8443\n    upstream_timeout: 7s\n")
+	route := srv["routes"].([]any)[0].(map[string]any)
+	for _, h := range route["handle"].([]any) {
+		m := h.(map[string]any)
+		if m["handler"] != "reverse_proxy" {
+			continue
+		}
+		tls, ok := m["transport"].(map[string]any)["tls"].(map[string]any)
+		if !ok {
+			t.Fatal("https upstream has no tls transport block")
+		}
+		if tls["handshake_timeout"] != "7s" {
+			t.Errorf("handshake_timeout = %v, want 7s", tls["handshake_timeout"])
+		}
+		return
+	}
+	t.Fatal("no reverse_proxy handler")
+}

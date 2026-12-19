@@ -876,7 +876,7 @@ func TestRateLimitBackendTTLDeprecated(t *testing.T) {
 	}
 }
 
-// The response window is its own setting: 32KB by default, overridable per
+// The response window is its own setting: 128KB by default, overridable per
 // route, independent of max_inspect_size.
 func TestResponseInspectSizeDefaultAndOverride(t *testing.T) {
 	c := loadYAML(t, `
@@ -900,7 +900,7 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]int64{"default": 32 * 1024, "wide": 1024 * 1024}
+	want := map[string]int64{"default": 128 * 1024, "wide": 1024 * 1024}
 	for _, r := range routes {
 		if w, ok := want[r.ID]; ok {
 			if r.Inspection.MaxResponseInspectSize != w {

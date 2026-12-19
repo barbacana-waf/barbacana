@@ -17,7 +17,7 @@ const (
 
 	defaultEvaluationTimeout       = "50ms"
 	defaultMaxInspectSize          = "128KB"
-	defaultMaxResponseInspectSize  = "32KB"
+	defaultMaxResponseInspectSize  = "128KB"
 	defaultMaxMemoryBuffer         = "128KB"
 	defaultDecompressionRatioLimit = 100
 	defaultJSONDepth               = 20

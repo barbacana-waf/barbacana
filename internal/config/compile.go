@@ -212,14 +212,20 @@ func compileRoute(r Route, routeID string, mode1Hosts []string) (map[string]any,
 		"protocol":    "http",
 		"compression": false,
 	}
-	// upstream_timeout bounds connecting and waiting for the response
-	// headers. It does not bound the response body.
+	// upstream_timeout bounds connecting, the TLS handshake and waiting
+	// for the response headers. It does not bound the response body.
 	if r.UpstreamTimeout != "" {
 		transport["dial_timeout"] = r.UpstreamTimeout
 		transport["response_header_timeout"] = r.UpstreamTimeout
 	}
 	if u.Scheme == "https" {
-		transport["tls"] = map[string]any{}
+		tls := map[string]any{}
+		// Caddy sets no handshake timeout by default, and neither the
+		// dial nor the response-header timeout covers the handshake.
+		if r.UpstreamTimeout != "" {
+			tls["handshake_timeout"] = r.UpstreamTimeout
+		}
+		transport["tls"] = tls
 	}
 	proxy := map[string]any{
 		"handler":   "reverse_proxy",

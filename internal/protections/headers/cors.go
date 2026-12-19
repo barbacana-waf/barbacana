@@ -68,6 +68,10 @@ func (ch *CORSHandler) SetCORSHeaders(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del(k)
 		}
 	}
+	// The CORS headers depend on the request's Origin, including when it
+	// is absent or not allowed and none are set: without Vary, a cache can
+	// serve that response to an allowed origin.
+	addVaryOrigin(w.Header())
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return

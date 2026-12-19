@@ -149,8 +149,8 @@ step_integration() {
 }
 
 # `-o rules` tells make the rules target is up to date, so the build does not
-# run `go run ./cmd/tools/rules` again. The rules step has already made sure
-# the rules exist. `-o build` does the same for targets that depend on build.
+# run `go run ./cmd/tools/rules` again. The rules step has already
+# regenerated the rules. `-o build` does the same for targets that depend on build.
 step_build() { make -o rules build; }
 step_blackbox() { make -o rules -o build test-blackbox; }
 # The fast subset of the protection matrix; the full run is `make test-matrix`.
@@ -232,10 +232,11 @@ run_expectations() {
 
 run_expectations
 
+# Always regenerate the rules: rules left over from another branch or CRS
+# version would otherwise be embedded in the build. A cached run takes well
+# under a second: it reuses the downloaded tarball and checks its checksum.
 if skipped rules; then
 	record rules SKIP 0 "" "VERIFY_SKIP"
-elif [ -f internal/protections/crs/crs-setup.conf ] && [ -d internal/protections/crs/rules ]; then
-	record rules SKIP 0 "" "present"
 else
 	run_step rules make rules
 fi

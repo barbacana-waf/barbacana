@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -241,6 +242,62 @@ func TestUpstreamTimeoutCutsOffSilentUpstream(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 500 {
 		t.Errorf("status = %d, want a 5xx from the timed-out upstream", resp.StatusCode)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("response took %v, want about 1s", d)
+	}
+}
+
+// An https upstream that accepts the TCP connection and never answers the
+// TLS handshake is cut off after upstream_timeout too.
+func TestUpstreamTimeoutCutsOffStalledTLSHandshake(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	var conns []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Hold the connection open and never reply.
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	port := freePort(t)
+	dir := t.TempDir()
+	path := dir + "/waf.yaml"
+	body := fmt.Sprintf("version: v1beta1\nport: %d\ndata_dir: %s\nroutes:\n  - id: app\n    upstream: https://%s\n    upstream_timeout: 1s\n",
+		port, dir+"/data", ln.Addr().String())
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startServer(t, path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	start := time.Now()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/x", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 500 {
+		t.Errorf("status = %d, want a 5xx from the stalled handshake", resp.StatusCode)
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("response took %v, want about 1s", d)

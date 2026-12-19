@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
@@ -50,14 +52,17 @@ func NewValidator(specPath string, routeCfg config.Resolved) (*Validator, error)
 		return nil, fmt.Errorf("validate openapi spec %s: %w", specPath, err)
 	}
 
-	// Barbacana matches on path and method only: the spec's servers list
-	// (hosts and base paths) is ignored, including per-path and
-	// per-operation overrides.
-	doc.Servers = nil
+	// The route's host and upstream come from Barbacana's config, so the
+	// scheme and host of each server are dropped. The base path is kept:
+	// with a server of https://api.example.com/v1, /things is served at
+	// /v1/things.
+	stripServerHosts(doc.Servers)
 	for _, item := range doc.Paths.Map() {
-		item.Servers = nil
+		stripServerHosts(item.Servers)
 		for _, op := range item.Operations() {
-			op.Servers = nil
+			if op.Servers != nil {
+				stripServerHosts(*op.Servers)
+			}
 		}
 	}
 
@@ -104,6 +109,9 @@ func (v *Validator) Validate(ctx context.Context, r *http.Request) protections.D
 		Route:      route,
 		Options: &openapi3filter.Options{
 			MultiError: true,
+			// Validate only. By default the library fills in the spec's
+			// defaults, rewriting the body, query and headers.
+			SkipSettingDefaults: true,
 			// Barbacana does not evaluate credentials: security
 			// requirements in the spec are satisfied by a no-op.
 			AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
@@ -152,7 +160,31 @@ func (v *Validator) routeError(ctx context.Context, r *http.Request, err error) 
 			"method", r.Method,
 		)
 	}
-	return protections.Decision{Block: true, Protection: leaf, Reason: reason}
+	d := protections.Decision{Block: true, Protection: leaf, Reason: reason}
+	if leaf == OpenAPIMethod {
+		d.Allow = v.allowedMethods(r)
+	}
+	return d
+}
+
+// probeMethods are the methods tried when building the Allow header.
+var probeMethods = []string{
+	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+	http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace,
+}
+
+// allowedMethods lists the methods the spec declares for the request's
+// path, for the Allow header that a 405 must carry (RFC 9110, 15.5.6).
+func (v *Validator) allowedMethods(r *http.Request) []string {
+	var allow []string
+	probe := r.Clone(r.Context())
+	for _, m := range probeMethods {
+		probe.Method = m
+		if _, _, err := v.router.FindRoute(probe); err == nil {
+			allow = append(allow, m)
+		}
+	}
+	return allow
 }
 
 // flattenErrors expands (possibly nested) multi-errors into single errors.
@@ -190,4 +222,45 @@ func classifyError(err error) string {
 		return OpenAPIContentType
 	}
 	return OpenAPIBody
+}
+
+// singleVariable matches a server URL that is one variable, such as {server}.
+var singleVariable = regexp.MustCompile(`^\{([^{}]+)\}$`)
+
+// stripServerHosts rewrites each server URL to its path, dropping the scheme
+// and host: https://api.example.com/v1 becomes /v1, and a server with no
+// path becomes the root. Variables in the path are kept.
+func stripServerHosts(servers openapi3.Servers) {
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		u := srv.URL
+		if m := singleVariable.FindStringSubmatch(u); m != nil {
+			if v, ok := srv.Variables[m[1]]; ok && v != nil {
+				u = v.Default
+			}
+		}
+		srv.URL = serverPath(u)
+	}
+}
+
+// serverPath returns the path of a server URL, or "/" when it has none.
+func serverPath(u string) string {
+	rest, hasHost := "", false
+	if _, after, ok := strings.Cut(u, "://"); ok {
+		rest, hasHost = after, true
+	} else if after, ok := strings.CutPrefix(u, "//"); ok {
+		rest, hasHost = after, true
+	}
+	if !hasHost {
+		if u == "" {
+			return "/"
+		}
+		return u
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[i:]
+	}
+	return "/"
 }

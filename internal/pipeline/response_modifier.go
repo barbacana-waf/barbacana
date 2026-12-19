@@ -222,7 +222,9 @@ func gunzipWindow(data []byte, limit int) []byte {
 // nothing. Without this the client picks an encoding the WAF cannot inspect
 // (br, zstd) and so switches response-body inspection off for itself.
 func restrictAcceptEncoding(h http.Header) {
-	gzipOK := false
+	// An explicit gzip entry decides; * applies only when gzip is not
+	// named (RFC 9110 §12.5.3), so "gzip;q=0, *" refuses gzip.
+	explicit, explicitOK, wildcardOK := false, false, false
 	for _, v := range h.Values("Accept-Encoding") {
 		for _, part := range strings.Split(v, ",") {
 			coding, params, _ := strings.Cut(part, ";")
@@ -232,13 +234,19 @@ func restrictAcceptEncoding(h http.Header) {
 			}
 			// q=0 (in any spelling: 0, 0.0, 0.000) means "not acceptable".
 			q := strings.ReplaceAll(strings.ToLower(params), " ", "")
-			if v, ok := strings.CutPrefix(q, "q="); ok && strings.Trim(v, "0.") == "" {
+			ok := true
+			if v, found := strings.CutPrefix(q, "q="); found && strings.Trim(v, "0.") == "" {
+				ok = false
+			}
+			if coding == "*" {
+				wildcardOK = wildcardOK || ok
 				continue
 			}
-			gzipOK = true
+			explicit = true
+			explicitOK = explicitOK || ok
 		}
 	}
-	if gzipOK {
+	if explicitOK || (!explicit && wildcardOK) {
 		h.Set("Accept-Encoding", "gzip")
 		return
 	}

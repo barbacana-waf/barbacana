@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"text/template"
 	"time"
 )
@@ -21,25 +22,25 @@ func WriteBlockResponse(w http.ResponseWriter, requestID string, statusCode int)
 	if statusCode == 0 {
 		statusCode = http.StatusForbidden
 	}
-	resp := ErrorResponse{
-		Error:     "blocked",
-		RequestID: requestID,
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSONError(w, statusCode, ErrorResponse{Error: "blocked", RequestID: requestID})
 }
 
 // WriteErrorResponse writes a JSON error response with a custom status code
 // and message. Used for non-403 blocks (e.g., 413, 415, 405).
 func WriteErrorResponse(w http.ResponseWriter, requestID string, statusCode int, message string) {
-	resp := ErrorResponse{
-		Error:     message,
-		RequestID: requestID,
-	}
+	writeJSONError(w, statusCode, ErrorResponse{Error: message, RequestID: requestID})
+}
+
+// writeJSONError writes resp with an explicit Content-Length, so the
+// response is complete as soon as it is flushed, even while the handler is
+// still running (a block decided mid-response).
+func writeJSONError(w http.ResponseWriter, statusCode int, resp ErrorResponse) {
+	var buf bytes.Buffer
+	_ = json.NewEncoder(&buf).Encode(resp)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(resp)
+	_, _ = w.Write(buf.Bytes())
 }
 
 // WriteCustomBlockResponse writes a block response using a custom template.
@@ -62,6 +63,7 @@ func WriteCustomBlockResponse(w http.ResponseWriter, requestID string, statusCod
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(statusCode)
 	_, _ = w.Write(buf.Bytes())
 }

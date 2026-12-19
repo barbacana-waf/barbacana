@@ -31,7 +31,7 @@ Most configurations need no change. Check these:
 - Paths with `..` segments are blocked, including encoded ones.
 - Clients that send the body very slowly are cut off: `slow_request_min_rate_bps` now works.
 - A route's `cors` block now overrides CORS headers sent by the upstream.
-- OpenAPI validation counts every violation, and a method the spec doesn't declare gets 405.
+- OpenAPI errors are classified by type, and a method the spec doesn't declare gets 405 with an `Allow` header.
 
 **Dependencies**
 
@@ -41,7 +41,7 @@ Most configurations need no change. Check these:
 ### Added
 
 - `trusted_proxies`: behind a load balancer, logs and rate limits use the real client IP.
-- `inspection.max_response_inspect_size` (default 32KB): how much of each response is inspected.
+- `inspection.max_response_inspect_size` (default 128KB): how much of each response is inspected.
 - Metric `waf_response_inspection_skipped_total`: responses that could not be inspected, by reason.
 
 ### Changed
@@ -49,6 +49,7 @@ Most configurations need no change. Check these:
 - Rate limiting uses less memory, and IPv6 clients share one limit per /64. `rate_limit.backend.ttl` is ignored.
 - HTTP/3 is served again in the auto-TLS modes. Three `http2_*` settings that never took effect are deprecated.
 - `waf_body_inspection_skipped_total` now counts rejected unreadable bodies.
+- OpenAPI validation no longer adds the spec's default values to requests.
 - CRS v4.31.0, and all Go modules, tools and CI actions updated.
 
 ### Fixed
@@ -57,8 +58,10 @@ Most configurations need no change. Check these:
 - Server-sent events and other streams reach the client right away.
 - In the auto-TLS modes, plain HTTP is redirected to HTTPS instead of proxied.
 - `upstream_timeout` now works.
+- In `detect_only`, or with `request-validation-max-body-size` disabled, a chunked body over `accept.max_body_size` is inspected up to the limit and forwarded instead of refused.
 - OpenAPI specs that use `security` or `servers` no longer block every request.
-- Metrics count each request once, and detections in `detect_only` are audited.
+- Metrics no longer count a request twice, and detections in `detect_only` are audited.
+- Metrics and logs for routes without an `id` now show the route's host, or `default`, instead of an empty name.
 - A reload that changes a startup-only setting fails and says a restart is needed.
 
 ## [0.10.2] - 2026-11-15

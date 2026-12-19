@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,7 +169,7 @@ func TestResponsePath_LeakInPrefixOfOversizedResponseBlocked(t *testing.T) {
 }
 
 // The response window is max_response_inspect_size, not max_inspect_size:
-// a leak past the default 32KB is released, and widening the window catches
+// a leak past a 32KB window is released, and widening the window catches
 // it without touching the request window.
 func TestResponsePath_ResponseWindowIsItsOwnSetting(t *testing.T) {
 	leakAt := func(offset, total int) caddyhttp.HandlerFunc {
@@ -185,7 +186,7 @@ func TestResponsePath_ResponseWindowIsItsOwnSetting(t *testing.T) {
 		window    int64
 		wantBlock bool
 	}{
-		{"default window misses a leak at 40KB", 32 * 1024, false},
+		{"32KB window misses a leak at 40KB", 32 * 1024, false},
 		{"wider window catches it", 128 * 1024, true},
 	}
 	for _, c := range cases {
@@ -260,5 +261,47 @@ func TestResponsePath_LeakInGzipResponseBlocked(t *testing.T) {
 	}
 	if upstreamAE != "gzip" {
 		t.Errorf("upstream saw Accept-Encoding %q, want gzip", upstreamAE)
+	}
+}
+
+// A block decided when a large response outgrows the window reaches the
+// client right away, not when the upstream finishes sending the rest.
+func TestResponsePath_OverflowBlockIsNotHeldBackByUpstream(t *testing.T) {
+	const total = 300 * 1024
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Content-Length", strconv.Itoa(total))
+		w.WriteHeader(http.StatusOK)
+		leak := "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version"
+		first := 64 * 1024
+		_, _ = io.WriteString(w, leak+strings.Repeat(" ", first-len(leak)))
+		// The upstream stalls after the window is full.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		_, _ = io.WriteString(w, strings.Repeat(" ", total-first))
+		return nil
+	})
+	res := testResolved("overflow-block-flush", false, nil)
+	res.Inspection.MaxResponseInspectSize = 32 * 1024
+	h := provisionHandler(t, res)
+	srv := serveThrough(t, h, next)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	start := time.Now()
+	resp, err := client.Get(srv.URL + "/x")
+	if err != nil {
+		t.Fatalf("block response not received while the upstream stalls: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusOK || bytes.Contains(body, []byte("SQL syntax")) {
+		t.Errorf("want the block response, got status %d", resp.StatusCode)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("block took %v to arrive, want it before the upstream finishes", d)
 	}
 }
