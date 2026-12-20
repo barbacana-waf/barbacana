@@ -89,10 +89,17 @@ var (
 	// BodySpooledTotal counts requests where the body was spooled to disk.
 	BodySpooledTotal *prometheus.CounterVec
 
-	// BodyInspectionSkippedTotal counts requests forwarded to the upstream
-	// without their body being inspected, because it could not be
-	// buffered. A fail-open: no body rule ran on those requests.
+	// BodyInspectionSkippedTotal counts requests rejected with 400 because
+	// their body could not be read (for example an invalid chunk-size line).
+	// The name predates the fix: those requests used to be forwarded
+	// uninspected.
 	BodyInspectionSkippedTotal *prometheus.CounterVec
+
+	// ResponseInspectionSkippedTotal counts responses (or parts of them) the
+	// response phase did not inspect, by reason: overflow (the body passed
+	// max_response_inspect_size), encoded (Content-Encoding other than identity;
+	// status and headers only) or not_inspectable (Content-Type not inspected).
+	ResponseInspectionSkippedTotal *prometheus.CounterVec
 
 	// DecompressionRejectedTotal counts requests rejected for decompression ratio.
 	DecompressionRejectedTotal *prometheus.CounterVec
@@ -183,13 +190,15 @@ func Init() {
 			Help: "Requests where body was spooled to disk.",
 		}, []string{"route"})
 
-		// A fail-open signal: the request reached the upstream with its
-		// body never examined, so no body rule could have blocked it.
-		// Expected to sit at zero; any sustained rate is worth an alert.
 		BodyInspectionSkippedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "waf_body_inspection_skipped_total",
-			Help: "Requests forwarded without body inspection because the body could not be buffered.",
+			Help: "Requests rejected with 400 because the body could not be read.",
 		}, []string{"route"})
+
+		ResponseInspectionSkippedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+			Name: "waf_response_inspection_skipped_total",
+			Help: "Responses not fully inspected, by reason (overflow, encoded, not_inspectable).",
+		}, []string{"route", "reason"})
 
 		DecompressionRejectedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "waf_decompression_rejected_total",

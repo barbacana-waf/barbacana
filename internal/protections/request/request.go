@@ -2,11 +2,13 @@
 package request
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -114,21 +116,26 @@ func (v *Validator) ValidateRequest(ctx context.Context, r *http.Request) protec
 		}
 	}
 
-	// Content-type gating.
-	if len(v.cfg.Accept.ContentTypes) > 0 && hasBody(r) {
+	// Content-type gating. A request has a body when its framing says so,
+	// whatever the method.
+	if hasBody(r) {
 		ct := r.Header.Get("Content-Type")
-		if ct != "" && !v.isContentTypeAllowed(ct) {
+		if ct == "" {
+			// With an undeclared length (chunked, HTTP/2 without END_STREAM)
+			// the framing does not say whether a body follows; bodiless GETs
+			// arrive this way. ValidateUndeclaredBody decides once it is read.
+			if r.ContentLength > 0 && !protections.IsDisabled(RequireContentType, disabled) {
+				return protections.Block(RequireContentType, "request with a body but no Content-Type")
+			}
+		} else if base, err := protections.MediaType(ct); err != nil {
+			if !protections.IsDisabled(RequireContentType, disabled) || len(v.cfg.Accept.ContentTypes) > 0 {
+				return protections.Block(RequireContentType, fmt.Sprintf("unparseable Content-Type %q", ct))
+			}
+		} else if len(v.cfg.Accept.ContentTypes) > 0 && !v.isContentTypeAllowed(base) {
 			return protections.Decision{
 				Block: true, Protection: RequireContentType,
 				Reason: fmt.Sprintf("content type %q not allowed", ct),
 			}
-		}
-	}
-
-	// Require content type for methods with body.
-	if !protections.IsDisabled(RequireContentType, disabled) {
-		if hasBody(r) && r.Header.Get("Content-Type") == "" {
-			return protections.Block(RequireContentType, "POST/PUT/PATCH without Content-Type")
 		}
 	}
 
@@ -145,9 +152,16 @@ func (v *Validator) ValidateJSONBody(ctx context.Context, body []byte) protectio
 	disabled := v.cfg.Disable
 
 	if !protections.IsDisabled(JSONDepthLimit, disabled) || !protections.IsDisabled(JSONKeyLimit, disabled) {
-		depth, keys, err := analyzeJSON(body)
+		depthLimit, keyLimit := v.cfg.Inspection.JSONDepth, v.cfg.Inspection.JSONKeys
+		if protections.IsDisabled(JSONDepthLimit, disabled) {
+			depthLimit = math.MaxInt
+		}
+		if protections.IsDisabled(JSONKeyLimit, disabled) {
+			keyLimit = math.MaxInt
+		}
+		depth, keys, err := analyzeJSON(body, depthLimit, keyLimit)
 		if err != nil {
-			return protections.Allow() // Not valid JSON — let CRS handle it.
+			return protections.Allow() // Invalid before any limit was reached: left to the malformed-body rule.
 		}
 		if !protections.IsDisabled(JSONDepthLimit, disabled) && depth > v.cfg.Inspection.JSONDepth {
 			return protections.Decision{
@@ -167,16 +181,17 @@ func (v *Validator) ValidateJSONBody(ctx context.Context, body []byte) protectio
 
 // ValidateXMLBody checks XML depth and entity expansion limits.
 func (v *Validator) ValidateXMLBody(ctx context.Context, body []byte) protections.Decision {
-	if !v.cfg.RunXMLParser {
-		return protections.Allow()
-	}
-
+	// The external-entity check does not depend on the route's parser
+	// setting: Coraza parses any XML media type with its XML processor.
 	disabled := v.cfg.Disable
 	if !protections.IsDisabled(XMLExternalEntity, disabled) && xmlExternalEntity.Match(body) {
 		return protections.Decision{
 			Block: true, Protection: XMLExternalEntity,
 			Reason: "XML body declares an external DOCTYPE or SYSTEM/PUBLIC entity",
 		}
+	}
+	if !v.cfg.RunXMLParser {
+		return protections.Allow()
 	}
 	if !protections.IsDisabled(XMLDepthLimit, disabled) || !protections.IsDisabled(XMLEntityExpansion, disabled) {
 		depth, entities, err := analyzeXML(body)
@@ -208,52 +223,83 @@ func (v *Validator) isMethodAllowed(method string) bool {
 	return false
 }
 
-func (v *Validator) isContentTypeAllowed(ct string) bool {
-	// Normalize: strip parameters like charset.
-	base := ct
-	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
-		base = strings.TrimSpace(ct[:idx])
-	}
-	base = strings.ToLower(base)
+// isContentTypeAllowed reports whether base, a lowercase media type, is in the
+// route's allowlist (lowercased when the config is resolved).
+func (v *Validator) isContentTypeAllowed(base string) bool {
 	for _, allowed := range v.cfg.Accept.ContentTypes {
-		if strings.ToLower(allowed) == base {
+		if allowed == base {
 			return true
 		}
 	}
 	return false
 }
 
-func hasBody(r *http.Request) bool {
-	return r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH"
+// ValidateUndeclaredBody is the require-content-type check for a request of
+// undeclared length, run once the body is buffered: only then is it known
+// whether there is a body to declare a type for.
+func (v *Validator) ValidateUndeclaredBody(r *http.Request, body []byte) protections.Decision {
+	if r.ContentLength >= 0 || len(body) == 0 || r.Header.Get("Content-Type") != "" ||
+		protections.IsDisabled(RequireContentType, v.cfg.Disable) {
+		return protections.Allow()
+	}
+	return protections.Block(RequireContentType, "request with a body but no Content-Type")
 }
 
-func analyzeJSON(data []byte) (maxDepth, keyCount int, err error) {
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	depth := 0
+// hasBody reports whether the request's framing says it may carry a body.
+func hasBody(r *http.Request) bool {
+	return r.ContentLength != 0
+}
+
+// analyzeJSON walks the document token by token, tracking the nesting of
+// objects and arrays so that a string counts as a key only in key position.
+// It returns as soon as depth exceeds depthLimit or keys exceed keyLimit
+// (the returned values then exceed the limit); a document that breaks before
+// either limit is reached returns the decoder's error.
+func analyzeJSON(data []byte, depthLimit, keyLimit int) (maxDepth, keyCount int, err error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var stack []byte // '{' or '[' for each open container
+	expectKey := false
+	// valueDone records that a value just ended inside the current container.
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1] == '{' {
+			expectKey = true
+		}
+	}
 	for {
 		t, err := dec.Token()
 		if err == io.EOF {
-			break
+			return maxDepth, keyCount, nil
 		}
 		if err != nil {
 			return 0, 0, err
 		}
-		switch t {
-		case json.Delim('{'), json.Delim('['):
-			depth++
-			if depth > maxDepth {
-				maxDepth = depth
+		if d, ok := t.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				stack = append(stack, byte(d))
+				expectKey = d == '{'
+				if len(stack) > maxDepth {
+					maxDepth = len(stack)
+					if maxDepth > depthLimit {
+						return maxDepth, keyCount, nil
+					}
+				}
+			default:
+				stack = stack[:len(stack)-1]
+				valueDone()
 			}
-		case json.Delim('}'), json.Delim(']'):
-			depth--
-		default:
-			// Count keys: strings that appear at the start of an object.
-			if _, ok := t.(string); ok && depth > 0 {
-				keyCount++
-			}
+			continue
 		}
+		if n := len(stack); n > 0 && stack[n-1] == '{' && expectKey {
+			keyCount++
+			expectKey = false
+			if keyCount > keyLimit {
+				return maxDepth, keyCount, nil
+			}
+			continue
+		}
+		valueDone()
 	}
-	return maxDepth, keyCount / 2, nil // Keys appear as token + value pairs
 }
 
 // xmlEntityDecl and xmlEntityRef find what an entity-expansion attack is made
@@ -314,4 +360,3 @@ func analyzeXML(data []byte) (maxDepth, entityCount int, err error) {
 	}
 	return maxDepth, entityCount, nil
 }
-

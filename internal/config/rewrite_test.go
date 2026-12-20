@@ -4,10 +4,10 @@ import "testing"
 
 func TestRewritePath(t *testing.T) {
 	cases := []struct {
-		name    string
-		rw      *RewriteCfg
-		path    string
-		want    string
+		name string
+		rw   *RewriteCfg
+		path string
+		want string
 	}{
 		{"nil rewrite", nil, "/api/users", "/api/users"},
 		{"strip prefix", &RewriteCfg{StripPrefix: "/api/v1"}, "/api/v1/users", "/users"},

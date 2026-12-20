@@ -1,0 +1,9 @@
+# expect-error: both resolve to route id
+version: v1beta1
+routes:
+  - match:
+      paths: ["/api/*"]
+    upstream: http://a:8000
+  - match:
+      paths: ["/api"]
+    upstream: http://b:8000

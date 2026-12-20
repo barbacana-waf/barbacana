@@ -1,0 +1,11 @@
+version: v1beta1
+port: 18080
+
+# No Hurl files: the requests here are written byte by byte on a raw socket
+# by TestRaw/raw-request-framing (rawsocket_test.go), because Hurl and curl
+# cannot send a chunked GET with no body or a broken chunk-size line.
+global:
+  mode: blocking
+
+routes:
+  - upstream: http://localhost:19000

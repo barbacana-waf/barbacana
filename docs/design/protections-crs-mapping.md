@@ -20,7 +20,7 @@ Barbacana also ships a few rules of its own, written in SecLang, in `internal/pr
 | 210xxx | `barbacana_xss.go` | `cross-site-scripting-function-call-evasion` |
 | 211xxx | `barbacana_php2shell.go` | `php-php2shell-session-upload-progress` |
 | 212xxx | `barbacana_php2shell.go` | `php-php2shell-part-headers` (212001, 212002), `php-php2shell-empty-file-controls` (212003) |
-| 213xxx | `barbacana_bodyparser.go` | `http-compliance-malformed-body` (213003). 213001 and 213002 only select the XML and JSON body parser from Content-Type and are orchestration, not mapped. |
+| 213xxx | `barbacana_bodyparser.go` | `http-compliance-malformed-body` (213003, JSON, XML and multipart bodies; the native multipart validator shares the leaf). 213001 and 213002 only select the XML and JSON body parser from Content-Type and are orchestration, not mapped. |
 
 ## Always-enabled orchestration rules (not user-controllable)
 
@@ -147,4 +147,4 @@ Every rule ID appearing as a `SecRule`/`SecAction` `id:` attribute in the in-sco
 
 ### Audit completeness
 
-For each in-scope file, the union of rule IDs listed under that file's sub-protections plus the rule IDs in the "Always-enabled orchestration rules" section equals the file's full rule-ID set, with no duplicates. This invariant is enforced in the Go registry tests (see `internal/protections/crs/registry_test.go` TODO, WBS A2c).
+For each in-scope file, the union of rule IDs listed under that file's sub-protections plus the rule IDs in the "Always-enabled orchestration rules" section equals the file's full rule-ID set, with no duplicates. No test enforces this yet. The tests cover the other direction: `TestCRSLeavesHaveRules` checks that every rule ID a leaf lists exists in the embedded rules or in Barbacana's own SecRules, and `TestCatalogCRSMappingCrossReference` checks that every leaf's rule IDs resolve back to that leaf. A rule in an in-scope file that no leaf lists and that is not orchestration goes unnoticed.

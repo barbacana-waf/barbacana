@@ -8,6 +8,8 @@ import (
 	"mime/multipart"
 	"sort"
 	"strings"
+
+	"github.com/barbacana-waf/barbacana/internal/protections"
 )
 
 // Multipart bodies and the inspection window.
@@ -54,12 +56,17 @@ func isMultipartFormData(contentType string) (boundary string, ok bool) {
 // err is whatever the multipart reader reported if it could not walk the body:
 // multipart.ErrMessageTooLarge for a part whose header block is too large, or a
 // malformed-body error. The projection is then not usable.
-func projectMultipart(body []byte, boundary string, maxOut int) (out []byte, truncated bool, err error) {
+//
+// cut says body is a prefix of the real one (see protections.WithBodyCut). Then
+// running out of input ends the walk instead of failing it: the part being read
+// is closed where the input stops and the projection is terminated, so Coraza
+// is given a well-formed body made of what was read.
+func projectMultipart(body []byte, boundary string, maxOut int, cut bool) (out []byte, truncated bool, err error) {
 	mr := multipart.NewReader(bytes.NewReader(body), boundary)
 	var buf bytes.Buffer
 	for {
 		part, err := mr.NextRawPart()
-		if err == io.EOF {
+		if err == io.EOF || (err != nil && cut && protections.EndOfCutBody(err)) {
 			break
 		}
 		if err != nil {
@@ -87,6 +94,10 @@ func projectMultipart(body []byte, boundary string, maxOut int) (out []byte, tru
 		if part.FileName() != "" {
 			// An upload: its contents are the bytes that do not count.
 			if _, err := io.Copy(io.Discard, part); err != nil {
+				if cut && protections.EndOfCutBody(err) {
+					buf.WriteString("\r\n")
+					break
+				}
 				return nil, false, err
 			}
 		} else {
@@ -95,6 +106,10 @@ func projectMultipart(body []byte, boundary string, maxOut int) (out []byte, tru
 			room := int64(maxOut-buf.Len()) + 1
 			n, err := io.CopyN(&buf, part, room)
 			if err != nil && err != io.EOF {
+				if cut && protections.EndOfCutBody(err) {
+					buf.WriteString("\r\n")
+					break
+				}
 				return nil, false, err
 			}
 			if n == room {

@@ -1,7 +1,9 @@
 package base64decode
 
 import (
+	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/barbacana-waf/barbacana/internal/protections"
 )
@@ -17,6 +19,31 @@ import (
 func scanBody(body []byte, ia *protections.InspectionArgs, budget *budget) {
 	idx := 0
 	scanRuns(body, ia, budget, &idx)
+}
+
+// scanFormBody scans the names and values of a urlencoded form after
+// percent-decoding, in the order they appear in the body.
+func scanFormBody(body []byte, ia *protections.InspectionArgs, budget *budget, idx *int) {
+	budget.recording = true
+	defer func() { budget.recording = false }()
+	for _, pair := range strings.Split(string(body), "&") {
+		name, value, _ := strings.Cut(pair, "=")
+		for _, raw := range []string{name, value} {
+			if !strings.ContainsAny(raw, "%+") {
+				continue // the raw scan reads the same bytes
+			}
+			if decoded, err := url.QueryUnescape(raw); err == nil {
+				scanRuns([]byte(decoded), ia, budget, idx)
+			}
+			// A base64 value sent with a literal '+' reads as a space after
+			// decoding; lenient parsers keep the '+', so try that reading too.
+			if strings.Contains(raw, "+") {
+				if decoded, err := url.PathUnescape(raw); err == nil {
+					scanRuns([]byte(decoded), ia, budget, idx)
+				}
+			}
+		}
+	}
 }
 
 // scanRuns is the flat scan over one byte string. idx numbers the synthetic
@@ -42,7 +69,7 @@ func scanRuns(body []byte, ia *protections.InspectionArgs, budget *budget, idx *
 		}
 		if j-i >= minLen {
 			run := string(body[i:j])
-			if decoded, ok := TryDecode(run); ok {
+			if decoded, ok := TryDecode(run); ok && budget.fresh(decoded) {
 				if !budget.consume() {
 					return
 				}

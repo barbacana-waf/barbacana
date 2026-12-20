@@ -11,7 +11,7 @@ The pipeline is a strict sequence. Every request flows through every stage in or
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  1. TLS termination                             (Caddy)         │
-│  2. HTTP/2/3 frame limits                       (Caddy + cfg)   │
+│  2. HTTP/2/3 protocol defaults                  (Caddy)         │
 │  3. Slow request / read timeouts                (Caddy + cfg)   │
 │  4. Request size + URL + header limits          (request pkg)   │
 │  5. Input normalization                         (protocol pkg)  │
@@ -38,14 +38,14 @@ The pipeline is a strict sequence. Every request flows through every stage in or
 
 Ordering rationale:
 - Normalization runs before protocol hardening because `double-encoding` detection reads `URL.RawPath`, which `path-normalization` consumes. Once the path is canonicalised, later stages — including smuggling and CRLF detection on headers, and CRS — see a single canonical form (no `%253C` evading `<script>` rules). Protocol hardening operates primarily on headers, so it is not harmed by path normalization running first.
-- **Normalization is for detection, not for proxying.** `path-normalization` and `unicode-normalization` write the canonical form into a dedicated `InspectionPath` value on the request context; `r.URL` is never mutated. CRS evaluation reads the normalized form from that context (so it cannot be evaded by `%2e%2e/`, `\`, or double slashes). The reverse proxy reads `r.URL` directly, so the upstream sees the exact path bytes the client sent — `trailing-slash/` stays `trailing-slash/`, `/foo/../bar` reaches the upstream unchanged. This split is what keeps Barbacana a transparent proxy at the wire level while still running CRS against a canonical form. Null-byte and CRLF detections are the documented exception: those characters are never legitimate in a path and the protection blocks the request outright (it does not strip and forward).
+- **Normalization is for detection, not for proxying.** `path-normalization` and `unicode-normalization` write the canonical form into a dedicated `InspectionPath` value on the request context; `r.URL` is never mutated. CRS evaluation reads the normalized form from that context (so it cannot be evaded by `%2e%2e/`, `\`, or double slashes). The reverse proxy reads `r.URL` directly, so the upstream sees the exact path bytes the client sent — `trailing-slash/` stays `trailing-slash/`, `//foo` reaches the upstream unchanged. A decoded path with a `..` segment (split on `/` and `\`) is the exception: `path-normalization` writes the canonical form into the inspection path and then blocks the request under `local-file-access-dot-dot-paths`, so `/foo/../bar` never reaches the upstream (in detect_only it is forwarded as sent). This split is what keeps Barbacana a transparent proxy at the wire level while still running CRS against a canonical form. Null-byte and CRLF detections are the documented exception: those characters are never legitimate in a path and the protection blocks the request outright (it does not strip and forward).
 - Content-type enforcement is owned by Barbacana's accept stage (`accept.content_types` per route), not by CRS. CRS rule 920420 (global content-type allowlist) is removed at engine construction time because it cannot express per-route policy and would contradict the route-scoped check. See `conventions.md` §"When protections overlap".
 - The body is read once, immediately before stage 7, and shared by every body-dependent stage. See "Request body handling" below for the size caps, memory use, the inspection window and the fail-open path.
 - Resource protection (decompression ratio) runs before body parsing so parsers never process a decompression-bomb payload. Only `gzip` and `deflate` encodings are checked; bodies exceeding the ratio are rejected at stage 7. The check counts decompressed bytes without keeping them, and the decompressed form is not passed to later stages.
 - Body parsing limits run before file upload validation, OpenAPI, and CRS so those downstream stages never receive an oversized or pathological document.
 - File upload validation runs after body parsing and before OpenAPI/CRS because multipart parsing must be bounded first.
 - OpenAPI runs before CRS because contract violations are cheaper to evaluate and provide a stronger signal.
-- CRS request evaluation runs immediately before the proxy, wrapped in a context deadline (`evaluation_timeout`). The proxy handler must never run before Coraza in the middleware chain. Barbacana runs CRS at sensitivity 1 with anomaly threshold 5 plus a curated set of higher-level rules. These values are not user-configurable — see `docs/design/security-evaluation.md` for the curated-rules mechanism.
+- CRS request evaluation runs immediately before the proxy, measured against a deadline (`evaluation_timeout`): blocked if the deadline has passed after the request-header phase, only counted in `waf_evaluation_timeout_total` if it passes later (Coraza cannot be interrupted; `max_inspect_size` is the real bound). The proxy handler must never run before Coraza in the middleware chain. Barbacana runs CRS at sensitivity 1 with anomaly threshold 5 plus a curated set of higher-level rules. These values are not user-configurable — see `docs/design/security-evaluation.md` for the curated-rules mechanism.
 - Header stripping runs before injection so injected values are not stripped by overlapping rules.
 
 ### Content-type gating
@@ -66,15 +66,13 @@ The `accept.content_types` field on a route controls which parsers are active. I
 | Response returned | 403 (see [Error responses](#error-responses)) | handed to `next.ServeHTTP`, upstream serves normally |
 
 Consequences:
-- In `detect_only` mode a single request can accumulate multiple matched protections across stages. The audit log emits **one** aggregated entry at the end of the pipeline (`matched_protections` is a set), never one entry per stage.
+- In `detect_only` mode a single request can accumulate multiple matched protections across stages. The audit log emits **one** aggregated entry per request (`matched_protections` is a set), never one entry per stage. For a request that reaches the upstream, that entry and the `waf_requests_total` increment are made once, after the response phase, so a detection found only in the response is audited too and a response-phase block counts once.
 - `action` in the audit log is `"blocked"` only when a response was actually short-circuited. `"detected"` means the upstream was called despite a match.
 - Coraza is configured with `SecRuleEngine DetectionOnly` on routes where `mode` is `detect_only`; native protections check the effective mode on the route context and fall through to `next.ServeHTTP` after recording the decision.
 
 `detect_only` mode is advisory to the pipeline, not to the protection itself. Protections always *evaluate* and always *record*; the mode controls only whether the recorded decision terminates the request.
 
-### Implementation note: OpenAPI detect-only guard
-
-Most pipeline stages check `mode` at the handler level — the protection returns a block decision and the handler decides whether to act on it. The OpenAPI validator is the exception: it checks the mode internally and returns `Allow()` when `detect_only` is active, so the handler never sees a block. This works correctly but creates an inconsistency — a refactor that removes the internal check (expecting the handler to guard it, as every other stage does) would silently break `detect_only` for OpenAPI. If the OpenAPI validator is refactored, add an explicit `if h.resolved.Mode != config.ModeDetect` guard at the handler level (stage 8 in `handler.go`) to match the pattern used by all other stages.
+The OpenAPI validator follows the same rule: it always returns its finding, and the pipeline blocks only in blocking mode with `openapi.strict` true (the default). With `strict: false`, or in `detect_only`, a violation is forwarded, counted as `fail` in `waf_openapi_validation_total` and audited as `detected`.
 
 ## Error responses
 
@@ -111,7 +109,7 @@ The template is compiled once at config resolution time (`text/template`) and st
 | `internal/config` | Parse and validate YAML. Produce a typed `Config` struct. Compile `Config` to Caddy JSON. | `gopkg.in/yaml.v3`, Caddy types |
 | `internal/pipeline` | Orchestration helpers shared across protections (request context, decision objects, mode logic, error response generation, audit emission). Integration tests live here. | `internal/audit`, `internal/metrics` |
 | `internal/protections` | The `Protection` interface, the canonical catalog (`Catalog []Group`), and the rendering helpers consumed by `barbacana --catalog`. | none |
-| `internal/protections/crs` | Coraza/CRS integration: rule loading, anomaly scoring, sub-protection mapping, evaluation timeout enforcement. | `coraza`, embedded `rules/` |
+| `internal/protections/crs` | Coraza/CRS integration: rule loading, anomaly scoring, sub-protection mapping, evaluation timeout accounting. | `coraza`, embedded `rules/` |
 | `internal/protections/protocol` | Native protocol hardening + normalization protections. | `internal/protections` |
 | `internal/protections/headers` | Security header injection and stripping. | `internal/protections` |
 | `internal/protections/openapi` | OpenAPI 3.x contract enforcement. | `kin-openapi` (or chosen lib) |
@@ -143,8 +141,8 @@ Steps inside `internal/config`:
 4. **Compile**: walk routes, emit a Caddy `apps.http.servers.barbacana` JSON tree. Each route becomes a Caddy `route` with an ordered handler list matching the lifecycle above. Coraza is configured per route (rule exclusions, DetectionOnly vs On, SecRequestBodyNoFilesLimit from `max_inspect_size`, SecRequestBodyInMemoryLimit from `max_memory_buffer`). Path rewrites compile to Caddy `rewrite` handlers. Content-type gating determines which parser handlers are included. The top-level `data_dir` key compiles to Caddy's root `storage.file_system` JSON object (`module: file_system`, `root: <data_dir>`); this is where Caddy persists TLS certificates, ACME account keys, and OCSP staples across restarts.
 
    The listener shape depends on the deployment mode (see `config-schema.md`):
-   - **Mode 1** (`host` is set): the server listens on `:443` and `:80`, a single host matcher is attached to every route, and automatic HTTPS provisions a Let's Encrypt certificate for the configured hostname. Caddy handles the `:80` → `:443` redirect.
-   - **Mode 2** (no `host`, every route has `match.hosts`): hostnames are collected from all routes, the server listens on `:443` and `:80`, and automatic HTTPS provisions one certificate per hostname with the same redirect behavior.
+   - **Mode 1** (`host` is set): the server listens on `:443` only, a single host matcher is attached to every route, and automatic HTTPS provisions a Let's Encrypt certificate for the configured hostname. Caddy creates its own server on `:80` for the `:80` → `:443` redirect and ACME challenges; the proxy routes are never reachable over plaintext.
+   - **Mode 2** (no `host`, every route has `match.hosts`): hostnames are collected from all routes, the server listens on `:443` only, and automatic HTTPS provisions one certificate per hostname with the same redirect behavior.
    - **Mode 3** (`port` is set, no `host`, no `match.hosts`): the server listens on `:<port>` with plain HTTP only. Automatic HTTPS is disabled in the compiled JSON (`automatic_https.disable: true`) so Caddy never attempts to bind `:80`/`:443` or request certificates — the expectation is that a load balancer terminates TLS upstream of this process.
 5. **Hand to Caddy**: `caddy.Load(jsonBytes, false)` for initial start; `caddy.Load(jsonBytes, false)` again for SIGHUP reload (Caddy diffs internally, zero downtime).
 
@@ -166,15 +164,17 @@ Every stage from the request lifecycle above runs inside the single `barbacana` 
 
 ```
  1.  rate limiting                (sliding-window per-key; skip when no rate_limit: block configured)
+                                  per-process memory state, reset by a config reload; keys: client IP (IPv6 by /64),
+                                  or a header value (SHA-256 digest when > 64 bytes); an entry lives one window
  2.  request validation           (size, URL, header counts, methods, content-type gating)
  3.  normalization + protocol     (double-encode → path-norm → unicode-norm → smuggling → CRLF → null-byte → method-override)
- 4.  body buffering               (readBody, once; chunked bodies capped at max_body_size; body restored between stages)
+ 4.  body buffering               (readBody, once; capped at max_body_size+1; body restored between stages)
  5.  decompression ratio          (gzip/deflate only, resource pkg)
  6.  body parsing limits          (JSON depth/keys → XML depth/entities)
  7.  multipart file upload        (file count/size/MIME/double-extension — only if RunMultipartParser)
  8.  CORS preflight               (short-circuits OPTIONS; non-OPTIONS pass through)
  9.  OpenAPI validation           (path/method/params/body — only if spec configured)
-10.  base64 decoding              (decoded values added as synthetic args for CRS)
+10.  base64 decoding              (decoded values added as synthetic args for CRS; same window as Coraza; 50 values, 1000 with the flood leaf disabled)
 11.  CRS evaluation               (Coraza engine; anomaly threshold enforced here)
 12.  reverse proxy                (via next.ServeHTTP; response wrapped to strip/inject headers)
 13.  response header strip/inject (on WriteHeader in the responseModifier wrapper)
@@ -182,11 +182,11 @@ Every stage from the request lifecycle above runs inside the single `barbacana` 
 
 Notes:
 - `barbacana` must precede `reverse_proxy` so CRS evaluation runs before the upstream is called.
-- CRS response phases (3–4) run in `runResponsePhase` on every response whose body fits in `inspection.max_inspect_size`: `responseModifier` buffers status, headers and body, `Engine.EvaluateResponse` replays the request and evaluates them, and a blocking decision replaces the response. A larger response is flushed and streamed through with no response-phase evaluation at all. Only bodies of the MIME types in `WithResponseBodyMimeTypes` reach the body rules. The native `response-inspection` leaves (open redirects, OpenAPI response validation) are not built; their catalog descriptions open with "Not enforced yet:" and they are listed in `knownGaps` (`internal/protections/catalog_backing_test.go`).
-- The reverse-proxy transport is configured with `compression: false` (`DisableCompression=true`), so Go's `http.Transport` does not add `Accept-Encoding: gzip` to upstream requests — client↔upstream content negotiation is passed through unchanged (see `internal/config/compile.go`). This is a deliberate proxy-transparency choice, not an oversight. Implication for response-phase inspection: the body from the upstream may be gzip/br/deflate-encoded per the client's original `Accept-Encoding`, and Go's transport does *not* decompress it, so CRS sees compressed response bodies as compressed bytes. Decompressing them before CRS is unbuilt, and there is no request-side precedent to copy: `internal/protections/request/resource.go` only measures the request body's decompression ratio, and CRS sees request bodies as sent.
+- CRS response phases (3–4) run in `runResponsePhase` only on routes with at least one enabled response-phase leaf (derived from the catalog's rule IDs; `crs.ResponseLeaves`). On such a route, `responseModifier` buffers a response only when its Content-Type is one of the types the engine inspects (`crs.ResponseMimeTypes`, also given to Coraza); `Engine.EvaluateResponse` then replays the request and evaluates status, headers and body, and a blocking decision replaces the response. Every other response, `text/event-stream` included, is passed through at once and not evaluated, and flushes from the proxy are forwarded as soon as the response is in passthrough (the wrapper implements `FlushError`; while buffering a flush does nothing). Three cases are not fully inspected, each counted in `waf_response_inspection_skipped_total{route,reason}`: `not_inspectable` (Content-Type not on that list; not evaluated at all), `encoded` (a `Content-Encoding` other than identity or gzip, or a gzip body that does not decompress; status and headers are evaluated, the body is not, because CRS would see compressed bytes) and `overflow` (the body outgrows `max_response_inspect_size`, default 128KB and separate from the request window because it is paid on every response; status, headers and the first `max_response_inspect_size` bytes are evaluated before anything is released, a blocking decision replaces the response, and the rest of the body is streamed through uninspected). On overflow the block is answered immediately and the remainder of the upstream body is read and discarded. The native `response-inspection` leaves (open redirects, OpenAPI response validation) are not built; their catalog descriptions open with "Not enforced yet:" and they are listed in `knownGaps` (`internal/protections/catalog_backing_test.go`).
+- The reverse-proxy transport is configured with `compression: false` (`DisableCompression=true`), so Go's `http.Transport` does not add `Accept-Encoding: gzip` to upstream requests — client↔upstream content negotiation is passed through unchanged (see `internal/config/compile.go`). This is a deliberate proxy-transparency choice, not an oversight: on routes that do not inspect responses `Accept-Encoding` reaches the upstream unchanged. On a route with an enabled response-phase leaf, `runResponsePhase` narrows the upstream request's `Accept-Encoding` to `gzip` when the client offered gzip and removes it otherwise (`restrictAcceptEncoding`), and a `Content-Encoding: gzip` response is decompressed up to `max_response_inspect_size` bytes for evaluation while the client still receives the compressed bytes (`gunzipWindow`). Without this the requester chooses whether the response body is inspected: any browser's default `Accept-Encoding` made the upstream compress and the body was skipped. An upstream that answers with another encoding anyway gets header-phase evaluation only (the `encoded` case above).
 - `responseModifier.WriteHeader` writes 1xx informational statuses (notably `101 Switching Protocols`) straight through instead of buffering them for response-phase inspection. A protocol-upgrade handler (WebSocket, h2c) hijacks the raw connection immediately after issuing the 101 and never returns through the normal flush path, so buffering it would drop the status line and headers entirely. This means upgrade handshakes bypass response-phase inspection by construction — inspecting the handshake itself is a request-phase concern (headers, path), and the tunneled bytes after the upgrade are opaque to Coraza either way (see `docs/design/features.md`'s Tier 4 WebSocket/gRPC/GraphQL protocol-aware inspection entry for the unbuilt frame-level work). Upstream-fingerprinting header stripping (`Server`, `X-Powered-By`, etc.) still runs on 1xx responses before they're written, since an upgrade handshake can leak the same fingerprints as a final response; security header injection and CORS are skipped on 1xx as meaningless for an informational status.
 - Content-type gating (`RunJSONParser`, `RunXMLParser`, `RunMultipartParser`, `RunFormParser`) is evaluated at config resolution time and consulted inside the `barbacana` handler on each request — parsers are not conditionally added to the Caddy handler chain.
-- Slow-request and HTTP/2 hardening are configured on the Caddy server itself (`read_header_timeout`, HTTP/2 frame limits) via the compiled JSON, not as handlers.
+- Slow-request and HTTP/2 hardening are configured on the Caddy server itself (`read_header_timeout`, `read_min_rate`) via the compiled JSON, not as handlers.
 
 ## Request body handling
 
@@ -194,22 +194,21 @@ The public description is the "Request body" section of the docs site's request-
 
 **Reading.** `readBody` (`internal/pipeline/stages.go`) runs once, before the first stage with `needsBody`, and every body stage works on the returned bytes; stages that hand `r.Body` to a library reset it to a fresh reader of those bytes before and after. The upstream gets the original bytes back via `r.Body` at the end of `ServeHTTP`.
 
-- `Content-Length > 0`: read in full. `runRequestValidation` has already rejected a declared length over `accept.max_body_size` with 413 (`request-validation-max-body-size`) in blocking mode.
-- No declared length (chunked): read up to `max_body_size+1` bytes. Over the cap, `runBodySizeGuard` blocks with 413 under `request-validation-max-body-size` in every mode and with the leaf disabled, and logs a warning in those two cases. The body was only partly read, so neither inspecting nor forwarding it is possible without an unbounded read.
+- Every framing: read up to `max_body_size+1` bytes. Over the cap, in blocking mode with `request-validation-max-body-size` enabled, `runBodySizeGuard` blocks with 413 (`runRequestValidation` has already refused a declared length over the cap). In detect_only (the decision is recorded) or with the leaf disabled (nothing is recorded) the request goes on: the context is marked with `protections.WithBodyCut`, the stages inspect the bytes read, and at the end of `ServeHTTP` the upstream gets them followed by the unread remainder of the original body (`io.MultiReader`), streamed and never buffered. On a cut body, running out of input is not a parse error: the native multipart validator stops at the cut, the multipart projection closes the part being read and terminates itself, and Evaluate switches rule 213003 off for the transaction, the same exception the rule makes for Coraza's own window cut. Peak buffered memory is roughly concurrent requests x `max_body_size`, times a small factor for the stages that copy the body; there is no global budget.
 - `r.ContentLength` stays `-1` for chunked requests, and `addRequestHeaders` re-adds `Transfer-Encoding` for Coraza: CRS 920180/920181 reason about the pair.
-- Read error: fail-open. The bytes read so far are put back in front of the remainder, no body stage runs, a warning is logged and `waf_body_inspection_skipped_total` increments.
+- Read error (for example an invalid chunk-size line): the request is answered with 400 in every mode, even in detect_only or with a leaf disabled; no stage runs, the upstream is not called, a warning is logged and `waf_body_inspection_skipped_total` increments.
 
 **Memory.** The pipeline's copy of the body lives in memory, up to `max_body_size` per request. `inspection.max_memory_buffer` is passed to Coraza as `RequestBodyInMemoryLimit` and only bounds Coraza's own copy, which Coraza writes to a temp file beyond it. `ResourceValidator.SpoolBody` exists but is not called, so `waf_body_spooled_total` never increments.
 
 **Inspection window.** `Engine.fitToWindow` (`internal/protections/crs/crs.go`) decides what Coraza is given. A body of at most `max_inspect_size` bytes goes in as is. A larger `multipart/form-data` body is replaced, for Coraza only, by its projection (`multipart_projection.go`): part headers and non-file fields kept, upload contents dropped. What still does not fit is blocked with 413 under `resource-limits-max-inspection-size`; in detect_only, or with that leaf disabled, Coraza gets it with `SecRequestBodyLimitAction ProcessPartial` and inspects the first window. Coraza's own limit is `max_inspect_size+1`, because Coraza treats reaching the limit as exceeding it.
 
-**Parsing.** Rules 213001/213002 (`barbacana_bodyparser.go`) select Coraza's XML and JSON body processors from `Content-Type`; CRS 901360/901370 cover the AWS and `+json` types; multipart is selected by Coraza; everything else is parsed as URL-encoded. Rule 213003 (`http-compliance-malformed-body`) blocks a JSON/XML body that fails its parser, unless `INBOUND_DATA_ERROR` says it was cut at the window. Native checks on the same bytes: JSON depth/keys and XML depth/entities/external entities (`internal/protections/request`), multipart limits, and the base64 stage, which scans JSON bodies by their decoded strings.
+**Parsing.** Rules 213001/213002 (`barbacana_bodyparser.go`) select Coraza's XML and JSON body processors from `Content-Type`; CRS 901360/901370 cover the AWS and `+json` types; multipart is selected by Coraza; everything else is parsed as URL-encoded. Rule 213003 (`http-compliance-malformed-body`) blocks a JSON, XML or multipart body that fails its parser, unless `INBOUND_DATA_ERROR` says it was cut at the window; the native multipart validator blocks under the same leaf on any part it cannot parse and on `multipart/form-data` without a boundary. Native checks on the same bytes: JSON depth/keys and XML depth/entities/external entities (`internal/protections/request`), multipart limits, and the base64 stage, which scans JSON bodies by their decoded strings. The base64 stage reads the same bytes Coraza does (`Engine.InspectionBody`: at most `max_inspect_size`, and for multipart the projection without file contents), truncates a run before decoding so no decoded value exceeds 8 KiB, and stops at 50 decoded values per request whether or not `base64-decoding-flood` is enabled; that leaf decides only whether exceeding 50 blocks.
 
-**Compressed bodies.** `Content-Encoding` is in CRS's `restricted_headers_basic`, so 920450 blocks any compressed request body by default. The decompression-ratio check runs before CRS. With `http-compliance-restricted-headers` disabled, CRS inspects the compressed bytes.
+**Compressed bodies.** `Content-Encoding` is in CRS's `restricted_headers_basic`, so 920450 blocks any compressed request body by default. The decompression-ratio check runs before CRS and covers `gzip` and `deflate` (the zlib format, with a fallback to raw deflate). With `http-compliance-restricted-headers` disabled, or on a route that allows `Content-Encoding`, CRS inspects only the compressed bytes: the decompressed content is never inspected, so a compressed request body gets no body inspection.
 
 **Known gaps.**
 
-- A declared-length body is read in full, without a cap, in detect_only or with `request-validation-max-body-size` disabled.
+- There is no global budget on buffered bytes: peak memory is roughly concurrent requests x `max_body_size`.
 - After a read error, `Engine.Evaluate` reads the remaining body itself and puts back only what it got, so the upstream can receive a truncated body.
 - Compressed bodies, when allowed, are not inspected in decompressed form.
 - `resource-limits-max-memory` is a catalog leaf that nothing enforces; its description opens with "Not enforced yet:" and it is listed in `knownGaps`.
@@ -280,7 +279,8 @@ All metrics are registered in `internal/metrics` at startup. `prometheus/client_
 | `waf_security_headers_injected_total` | Counter | `route`, `header` | headers pkg |
 | `waf_evaluation_timeout_total` | Counter | `route` | crs pkg when deadline exceeded |
 | `waf_body_spooled_total` | Counter | `route` | reserved for disk spooling, which is not wired (`SpoolBody` is unused); never increments today |
-| `waf_body_inspection_skipped_total` | Counter | `route` | pipeline when the body could not be buffered and the request was forwarded uninspected — a fail-open; expected to stay at zero |
+| `waf_body_inspection_skipped_total` | Counter | `route` | pipeline when the body could not be read and the request was rejected with 400 (the name predates the fix, when such requests were forwarded uninspected) |
+| `waf_response_inspection_skipped_total` | Counter | `route`, `reason` (`overflow`/`encoded`/`not_inspectable`) | response phase, when a response is not fully inspected (see Response inspection above) |
 | `waf_decompression_rejected_total` | Counter | `route` | request pkg when ratio exceeded |
 | `waf_config_reload_total` | Counter | `result` | SIGHUP handler |
 | `waf_config_reload_timestamp_seconds` | Gauge | none | SIGHUP handler |
@@ -363,7 +363,7 @@ Trace correlation:
 - ECS uses native top-level `trace.id` and `span.id` fields.
 - Both are read from the active span context at emission time. Tracing-disabled paths leave the fields absent — neither formatter emits the keys with empty values.
 
-In blocking mode, audit emission happens at the moment a stage halts the pipeline. The fields aggregate every match accumulated up to that point — including any non-blocking sub-threshold matches CRS produced in the same `Evaluate` call. In `detect_only` mode, audit emission happens once at the end of all stages and aggregates everything matched across the request.
+A request refused before the upstream hop is audited at the moment a stage halts the pipeline; the fields aggregate every match accumulated up to that point — including any non-blocking sub-threshold matches CRS produced in the same `Evaluate` call. A request that reaches the upstream is audited once after the response phase (`detected`, or `blocked` when the response phase replaced the response) and aggregates everything matched across request and response. A clean request writes no entry.
 
 Notes:
 - One audit document per request, never one per protection. The internal collector deduplicates protections and CWEs.
@@ -401,20 +401,22 @@ Trace context propagation to upstream:
 - Caddy's `reverse_proxy` forwards `r.Header` as-is, so the upstream sees a continued trace context with the WAF span as parent. No transport wrapping is needed for header propagation.
 
 Lifecycle:
-- `cmd/serve.go` calls `observability.Setup` once at startup and `Provider.Shutdown` from a deferred function. Shutdown drains in a fresh context (the parent may already be cancelled by the signal that triggered shutdown), with a 5s timeout.
-- Repeated `Setup` calls drain the previous Provider synchronously to avoid leaking exporter goroutines on config reload.
+- `cmd/serve.go` calls `observability.Setup` once at startup and `Provider.Shutdown` from a deferred function. Tracing is restart-only: a reload that changes the `tracing` block fails (see Reload semantics), so the provider is never re-initialised while the process runs. Shutdown drains in a fresh context (the parent may already be cancelled by the signal that triggered shutdown), with a 5s timeout.
+- Repeated `Setup` calls drain the previous Provider synchronously, so a second call (for example in tests) does not leak exporter goroutines.
 
 Out of scope here: OTel metrics export via OTLP. The metrics path is Prometheus scrape on `/metrics`; doing both creates a double-counting risk.
 
 ## Reload semantics
 
-`SIGHUP` triggers a config re-read. The file is parsed, validated, and compiled to Caddy JSON. If any step fails, the running config is unchanged and the failure is logged + counted in `waf_config_reload_total{result="failure"}`. If all steps succeed, `caddy.Load` is called with the new JSON and Caddy performs a zero-downtime swap.
+`SIGHUP` triggers a config re-read. The file is parsed, validated, and compiled to Caddy JSON. If any step fails, the running config is unchanged and the failure is logged + counted in `waf_config_reload_total{result="error"}`. If all steps succeed, `caddy.Load` is called with the new JSON and Caddy performs a zero-downtime swap.
+
+`metrics_port`, `health_port`, the whole `tracing` block and `audit_log.format` are **restart-only**: those listeners, the tracing provider and the audit formatter are created once at startup. Before anything is touched, a reload compares them with the running values; if any differ, the whole reload fails, nothing changes, and the error names the fields that need a restart.
 
 The protection registry is **not** rebuilt on reload — only routes change. Adding a new protection requires a binary upgrade, not a config reload.
 
 ## What lives outside this pipeline
 
 - **TLS certificate storage**: managed by Caddy at `data_dir` (default `/data/barbacana`). Certificates for all hostnames are stored in a single directory alongside ACME account keys and OCSP staples. Container deployments must mount this path as a persistent volume; otherwise every restart re-issues certificates and quickly hits Let's Encrypt rate limits. In Mode 3 the directory is unused at runtime but still defaulted so switching to auto-TLS only requires a config change, not a volume change.
-- **HTTP/3**: Caddy native, configured via the same generated JSON.
+- **HTTP/3**: Caddy native. In the auto-TLS modes (1 and 2) the compiled server leaves Caddy's protocol list alone, so HTTP/1.1, HTTP/2 and HTTP/3 are served and cleartext HTTP/2 is off. In plain-HTTP mode (3) the list is set to HTTP/1.1, HTTP/2 and cleartext HTTP/2 (`h1`, `h2`, `h2c`), which turns HTTP/3 off. The `http2_*` limits in `global.protocol` are deprecated and not applied: Caddy has no server setting for them.
 - **Health endpoints**: served by a standalone `net/http` server on `health_port`, **only when `health_port > 0`**. Defaults to `0` (disabled) per principle 10. When disabled, no listener is opened and a startup info log records the fact.
 - **Metrics endpoint**: served by a standalone `net/http` server on `metrics_port`, **only when `metrics_port > 0`**. Defaults to `0` (disabled). Prometheus metric *registration* happens unconditionally at startup so every protection handler can safely increment its counters — only the `/metrics` HTTP listener is gated on the port. This keeps protection call sites free of nil-checks; counters simply accumulate in memory with no observer when the port is `0`.

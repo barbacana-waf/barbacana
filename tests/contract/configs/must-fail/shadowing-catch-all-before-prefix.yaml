@@ -1,0 +1,11 @@
+# expect-error: shadows
+version: v1beta1
+routes:
+  - id: all
+    match:
+      paths: ["/*"]
+    upstream: http://app:8000
+  - id: admin
+    match:
+      paths: ["/admin/*"]
+    upstream: http://admin:8000

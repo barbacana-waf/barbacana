@@ -7,6 +7,11 @@ version: v1beta1
 # Main proxy port — clients (or the upstream load balancer) hit this.
 port: 8080
 
+# Load balancers in front of barbacana (CIDR ranges or IPs). Their
+# X-Forwarded-For is trusted, so the audit log and IP rate limits see the real
+# client. Leave unset only if clients connect directly.
+# trusted_proxies: [10.0.0.0/8]
+
 # /metrics — Prometheus scrape target. Labels include route IDs and
 # protection names; keep this port on an internal network only.
 metrics_port: 9090

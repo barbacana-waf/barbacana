@@ -21,17 +21,18 @@ const (
 )
 
 type Config struct {
-	Version     string     `yaml:"version"`
-	Hosts       HostList   `yaml:"host"`
-	Port        int        `yaml:"port"`
-	DataDir     string     `yaml:"data_dir"`
-	MetricsPort int        `yaml:"metrics_port"`
-	HealthPort  int        `yaml:"health_port"`
-	RoutesDir   string     `yaml:"routes_dir"`
-	Global      Global     `yaml:"global"`
-	Tracing     TracingCfg `yaml:"tracing"`
-	AuditLog    AuditCfg   `yaml:"audit_log"`
-	Routes      []Route    `yaml:"routes"`
+	Version        string     `yaml:"version"`
+	Hosts          HostList   `yaml:"host"`
+	Port           int        `yaml:"port"`
+	TrustedProxies []string   `yaml:"trusted_proxies"` // load balancers whose X-Forwarded-For is trusted
+	DataDir        string     `yaml:"data_dir"`
+	MetricsPort    int        `yaml:"metrics_port"`
+	HealthPort     int        `yaml:"health_port"`
+	RoutesDir      string     `yaml:"routes_dir"`
+	Global         Global     `yaml:"global"`
+	Tracing        TracingCfg `yaml:"tracing"`
+	AuditLog       AuditCfg   `yaml:"audit_log"`
+	Routes         []Route    `yaml:"routes"`
 }
 
 // HostList is the YAML type for the top-level `host` key (deployment
@@ -146,12 +147,12 @@ type RateLimitCfg struct {
 }
 
 type SourceCfg struct {
-	Type string `yaml:"type"`         // "ip" | "header"
+	Type string `yaml:"type"`          // "ip" | "header"
 	Key  string `yaml:"key,omitempty"` // required when type == "header"
 }
 
 type BackendCfg struct {
-	Type    string `yaml:"type"`              // "memory"
+	Type    string `yaml:"type"` // "memory"
 	MaxKeys *int   `yaml:"max_keys,omitempty"`
 	TTL     string `yaml:"ttl,omitempty"`
 }
@@ -169,6 +170,7 @@ type AcceptCfg struct {
 type InspectionCfg struct {
 	EvaluationTimeout       string `yaml:"evaluation_timeout"`
 	MaxInspectSize          string `yaml:"max_inspect_size"`
+	MaxResponseInspectSize  string `yaml:"max_response_inspect_size"`
 	MaxMemoryBuffer         string `yaml:"max_memory_buffer"`
 	DecompressionRatioLimit *int   `yaml:"decompression_ratio_limit"`
 	JSONDepth               *int   `yaml:"json_depth"`
@@ -295,6 +297,7 @@ type ResolvedAccept struct {
 type ResolvedInspection struct {
 	EvaluationTimeout       time.Duration
 	MaxInspectSize          int64
+	MaxResponseInspectSize  int64
 	MaxMemoryBuffer         int64
 	DecompressionRatioLimit int
 	JSONDepth               int

@@ -7,7 +7,9 @@ Barbacana has two test tiers:
 1. **Unit tests** — table-driven, alongside the code, cover a single package in isolation.
 2. **Integration tests** — end-to-end in `internal/pipeline/integration_test.go`, exercise the full request path through a running barbacana binary against a mock upstream.
 
-There is no third tier. We do not write system tests, chaos tests, or load tests as part of the primary suite. Load testing is a separate operator concern.
+The black-box suite (`tests/blackbox/`, run by `make test-blackbox`) sits beside these tiers. It boots the built binary per scenario and drives it with Hurl files; the runner also checks, for every request, what the mock upstream received, so a block cannot be confused with an answer from somewhere else. Scenario files are expectations: see the rule on changing expectations in `CLAUDE.md`. Details are in `blackbox-tests.md`.
+
+There is no further tier. We do not write system tests, chaos tests, or load tests as part of the primary suite. Load testing is a separate operator concern.
 
 ## Unit tests
 
@@ -228,6 +230,23 @@ A leaf whose gap is known and accepted for now is listed in `knownGaps` in `inte
 - `empty.yaml` — a spec with zero paths, used to test that every request is rejected as undeclared.
 - Cases must cover: undeclared path, undeclared method for declared path, declared path with invalid body, declared path with invalid query param type, declared path with unlisted content type, valid request passes.
 
+## Protection matrix
+
+`tests/matrix/` drives the built binary with a table of payloads per catalog leaf, a table of harmless look-alikes and a list of disguises, and checks three fixed rules. It is where each CRS sub-protection is exercised end to end. See `matrix-tests.md`. `make test-matrix` runs it, `make test-matrix-fast` runs the fast subset that `make check` includes.
+
+## Config contract corpus
+
+`tests/contract/configs/` holds frozen YAML configs, each with a verdict, checked by `TestConfigContract` in `cmd/config_contract_test.go` (no build tag, so `go test ./...` runs it). The test calls the same code as `barbacana --validate`.
+
+- `must-load/`: configs that must load. It includes the example configs of the last release (`v0.10.2-*`), the current `configs/*.yaml`, complete configs from `config-schema.md`, and small hand-written route layouts that are valid and must stay valid. It catches "a config that loaded in the last release no longer loads".
+- `must-fail/`: configs that must be rejected. The first line is `# expect-error: <substring>` and the load error must contain it. It catches "a config that must be rejected is now accepted".
+
+Add a file whenever you fix a config bug or add a validation rule. See `tests/contract/README.md`.
+
+## Changing expectations
+
+Tests are the contract. An agent or contributor may add test cases freely. An existing expectation (an expected status, header, body or error, a config-corpus verdict, a scenario's request or config, a skipped or removed test) must not be changed or deleted unless a maintainer approved that specific change beforehand. An agent stops, explains the reason and asks. A fix that needs an expectation changed is a signal to ask, not to edit. Contributors call such changes out in the PR description. The `expectations` step of `make check` lists existing files changed under `tests/blackbox/scenarios/`, `tests/contract/`, `tests/matrix/`, `tests/ftw/ftw.yaml`, `tests/e2e/`, `tests/ratelimit/` and any `*_test.go`, compared with `VERIFY_BASE` (default `origin/master`, else `master`). New files are not listed. It reports `REVIEW` and never fails the run.
+
 ## What NOT to test
 
 - **Caddy internals.** We don't reimplement tests for reverse proxying, TLS, HTTP/2 framing, etc. If Caddy regresses, that is an upstream bug.
@@ -241,6 +260,9 @@ If a bug shows up in one of these "do not test" boundaries, the fix is an upstre
 ## Running locally
 
 ```
+# Everything fast, with a summary (expectations report, preflight, fmt, vet, tests, build, black-box, matrix, lint)
+make check
+
 # Unit tests (fast, always run)
 go test ./...
 

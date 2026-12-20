@@ -12,6 +12,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/barbacana-waf/barbacana/internal/audit"
 	"github.com/barbacana-waf/barbacana/internal/config"
@@ -154,6 +155,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	reqID := getRequestID(r)
 	ac := newAuditCollector()
+	ac.clientIP = clientIPOf(r)
 	startTime := time.Now()
 	// Upstream round-trip time, populated by runResponsePhase when the
 	// request reaches the proxy hop. Stays zero for requests blocked
@@ -184,19 +186,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		{name: "crs", run: h.runCRS, needsBody: true},
 	}
 	var body []byte
+	// bodyRest is the unread remainder of a body over max_body_size that is
+	// let through; it follows body to the upstream.
+	var bodyRest io.Reader
 	bodyBuffered := false
 	for _, s := range stages {
 		if s.needsBody && !bodyBuffered {
-			var oversized bool
-			body, oversized = h.readBody(ctx, r)
+			var err error
+			body, bodyRest, err = h.readBody(ctx, r)
 			bodyBuffered = true
-			// Catches the chunked / undeclared-Content-Length case that
-			// runRequestValidation's own check (ContentLength > 0 gated)
-			// cannot see, since it runs before the body is read. The body
-			// was only read up to the cap, so it can be neither inspected
-			// nor forwarded whole: it is always refused.
-			if oversized {
-				h.runStage(ctx, w, r, reqID, ac, body, stage{name: "body-size-guard", run: h.runBodySizeGuard})
+			if err != nil {
+				h.runStage(ctx, w, r, reqID, ac, nil, stage{name: "request-validation", run: h.runBodyUnreadable})
+				return nil
+			}
+			// A body over the cap, declared or chunked: refused in blocking
+			// mode; otherwise the stages inspect the part that was read.
+			if bodyRest != nil {
+				if h.runStage(ctx, w, r, reqID, ac, body, stage{name: "body-size-guard", run: h.runBodySizeGuard}) {
+					return nil
+				}
+				ctx = protections.WithBodyCut(ctx)
+				r = r.WithContext(ctx)
+			}
+			if h.runStage(ctx, w, r, reqID, ac, body, stage{name: "request-validation", run: h.runUndeclaredBody}) {
 				return nil
 			}
 		}
@@ -205,28 +217,65 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
-	// Detect-only summary: emit one audit entry if any stage matched.
-	// Detect-mode matches do not bump RequestsBlockedTotal (nothing was
-	// blocked); each matched protection bumps DetectedThreatsTotal — the
-	// same counter the runner bumps in blocking mode — so per-protection
-	// threat counts are mode-independent.
-	if ac.hasMatches() {
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "detected").Inc()
-		for _, p := range ac.protections {
-			metrics.DetectedThreatsTotal.WithLabelValues(h.resolved.ID, p).Inc()
-		}
-		recordDetectedOnSpan(reqSpan, ac.protections)
-		h.emitAudit(ctx, r, reqID, ac, "detected", http.StatusOK)
-	} else {
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "allowed").Inc()
-	}
-
-	// Restore body for the reverse proxy.
-	if len(body) > 0 {
+	// Restore body for the reverse proxy, followed by whatever was not read.
+	switch {
+	case bodyRest != nil:
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), bodyRest))
+	case len(body) > 0:
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 
-	return h.runResponsePhase(ctx, w, r, reqID, ac, next, &upstreamElapsed)
+	// Deferred: the reverse proxy aborts the handler with a panic when the
+	// client goes away mid-response, and the request must still be counted
+	// and audited.
+	var ro responseOutcome
+	defer func() { h.finalize(ctx, r, reqID, ac, reqSpan, ro) }()
+	return h.runResponsePhase(ctx, w, r, reqID, ac, next, &upstreamElapsed, &ro)
+}
+
+// responseOutcome is what the response phase tells finalize: whether it
+// replaced the response with a block, and the status the client saw.
+type responseOutcome struct {
+	blocked    bool
+	protection string
+	status     int
+}
+
+// finalize is the one place a request that reached the response phase is
+// accounted for: one waf_requests_total increment, the per-protection
+// counters and one audit entry, whatever the request and response phases
+// found. Requests refused before the upstream hop are accounted for by
+// runStage, which also runs exactly once.
+func (h *Handler) finalize(ctx context.Context, r *http.Request, reqID string, ac *auditCollector, reqSpan trace.Span, ro responseOutcome) {
+	route := h.resolved.ID
+	switch {
+	case ro.blocked:
+		metrics.RequestsTotal.WithLabelValues(route, "blocked").Inc()
+		metrics.RequestsBlockedTotal.WithLabelValues(route, ro.protection).Inc()
+	case ac.hasMatches():
+		// Detect-mode matches do not bump RequestsBlockedTotal (nothing
+		// was blocked).
+		metrics.RequestsTotal.WithLabelValues(route, "detected").Inc()
+		recordDetectedOnSpan(reqSpan, ac.protections)
+	default:
+		metrics.RequestsTotal.WithLabelValues(route, "allowed").Inc()
+		return
+	}
+	// Each matched protection bumps DetectedThreatsTotal, the same counter
+	// the runner bumps for an early block, so per-protection threat counts
+	// are mode-independent.
+	for _, p := range ac.protections {
+		metrics.DetectedThreatsTotal.WithLabelValues(route, p).Inc()
+	}
+	if ro.blocked {
+		h.emitAudit(ctx, r, reqID, ac, "blocked", ro.status)
+		return
+	}
+	status := ro.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	h.emitAudit(ctx, r, reqID, ac, "detected", status)
 }
 
 // auditCollector accumulates matched protections, rule IDs, and CWEs across
@@ -237,6 +286,10 @@ type auditCollector struct {
 	cwes         map[string]bool
 	seenProt     map[string]bool
 	anomalyScore int
+	// clientIP is the client address computed once per request: Caddy's
+	// client IP (the forwarded client when the peer is a trusted proxy),
+	// else the connection's remote address.
+	clientIP string
 }
 
 func newAuditCollector() *auditCollector {
@@ -307,13 +360,11 @@ func (ac *auditCollector) hasMatches() bool { return len(ac.protections) > 0 }
 // span context from ctx, so this function does not need to look up
 // the trace ID itself.
 func (h *Handler) emitAudit(ctx context.Context, r *http.Request, reqID string, ac *auditCollector, action string, responseCode int) {
-	sourceIP, sourcePortStr, _ := net.SplitHostPort(r.RemoteAddr)
-	if sourceIP == "" {
-		sourceIP = r.RemoteAddr
-	}
+	sourceIP := ac.clientIP
+	// The peer's port belongs to the peer, not to a forwarded client.
 	sourcePort := 0
-	if sourcePortStr != "" {
-		if p, err := strconv.Atoi(sourcePortStr); err == nil {
+	if peer, portStr, err := net.SplitHostPort(r.RemoteAddr); err == nil && peer == sourceIP {
+		if p, err := strconv.Atoi(portStr); err == nil {
 			sourcePort = p
 		}
 	}
@@ -362,3 +413,15 @@ func getRequestID(r *http.Request) string {
 }
 
 var _ caddyhttp.MiddlewareHandler = (*Handler)(nil)
+
+// clientIPOf returns the client address Caddy computed from trusted_proxies
+// (caddyhttp.ClientIPVarKey), falling back to the connection's remote address.
+func clientIPOf(r *http.Request) string {
+	if ip, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string); ok && ip != "" {
+		return ip
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}

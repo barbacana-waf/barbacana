@@ -5,34 +5,14 @@
 # accepted — not silenced. Record the reason so the exception can be
 # re-evaluated when the dependency graph changes.
 
-# go-jose v3: GHSA-mgcc-cww5-fp2q (DoS parsing JWKs with RSA keys),
-# GHSA-4w3g-jfj2-cw2q (panic in CBC-HMAC), GHSA-vvm8-gf78-28g4 (panics in
-# JSON parsing). Same dependency path and reasoning for all three.
 [[IgnoredVulns]]
-id = "GHSA-mgcc-cww5-fp2q"
-reason = """
-No fixed version: go-jose/v3 v3.0.5 is the last v3 release and the
-advisory covers all of v3. It is linked only through main.go's
-`caddy/v2/modules/standard` -> `modules/caddypki` ->
-`smallstep/certificates/authority` -> `go.step.sm/crypto/jose` (`go mod why
--m github.com/go-jose/go-jose/v3`); smallstep/certificates v0.30.2 is the
-latest and still requires v3. The vulnerable parsers handle untrusted input
-only in Caddy's ACME server (`acme_server` handler) and PKI provisioners.
-internal/config/compile.go emits only the rewrite, barbacana and
-reverse_proxy handlers, never a `pki` app or `acme_server`, and the config
-schema has no raw-Caddy passthrough, so no request reaches go-jose v3.
-The ACME client used for automatic HTTPS (certmagic -> mholt/acmez) uses
-go-jose v4, not v3. v4 is pinned at v4.1.8: v4.1.9 does not build with
-smallstep/certificates v0.30.2. Re-evaluate if smallstep moves to v4 (then
-bump), if Barbacana
-ever exposes Caddy's PKI/ACME server, or if modules/standard is replaced
-by an explicit module list that drops caddypki.
-"""
+id = "GHSA-vvm8-gf78-28g4"
+reason = "github.com/go-jose/go-jose/v3 <= 3.0.5 has no fixed release (v3 is end-of-life). It is only listed in the module graph through github.com/caddyserver/caddy/v2 (go.mod requirement); no package built into barbacana, including tests, imports it (go list -deps -test ./... and go mod why -m both confirm), and go.mod does not require it. Caddy and its ACME/PKI code use go-jose/v4 here. Re-evaluate if a dependency starts importing go-jose/v3 or a fixed v3 is published."
 
 [[IgnoredVulns]]
 id = "GHSA-4w3g-jfj2-cw2q"
-reason = "Same path and reasoning as GHSA-mgcc-cww5-fp2q above: go-jose/v3 has no fix, is pulled in only via caddypki/smallstep, and Barbacana never mounts Caddy's PKI or ACME server."
+reason = "Same module and reasoning as GHSA-vvm8-gf78-28g4: go-jose/v3 has no fix and is not imported by any package in the build."
 
 [[IgnoredVulns]]
-id = "GHSA-vvm8-gf78-28g4"
-reason = "Same path and reasoning as GHSA-mgcc-cww5-fp2q above: go-jose/v3 has no fix, is pulled in only via caddypki/smallstep, and Barbacana never mounts Caddy's PKI or ACME server."
+id = "GHSA-mgcc-cww5-fp2q"
+reason = "Same module and reasoning as GHSA-vvm8-gf78-28g4: go-jose/v3 has no fix and is not imported by any package in the build."

@@ -1,0 +1,13 @@
+version: v1beta1
+port: 18080
+
+global:
+  mode: blocking
+
+routes:
+  - upstream: http://localhost:19000
+    accept:
+      content_types: [application/json, application/xml]
+    openapi:
+      spec: tests/blackbox/scenarios/openapi-content-type-only/spec.yaml
+      strict: true

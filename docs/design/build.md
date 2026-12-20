@@ -567,6 +567,7 @@ cd barbacana
 make rules         # fetches CRS and verifies checksum
 make build         # produces ./barbacana
 make test          # runs unit tests
+make check         # fast local loop: expectations report, preflight, fmt, vet, tests, build, black-box, lint
 ./barbacana --config configs/example.yaml
 ```
 

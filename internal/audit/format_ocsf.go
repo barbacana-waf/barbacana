@@ -114,7 +114,7 @@ func ocsfMetadata(e Event) map[string]any {
 	md := map[string]any{
 		"version": "1.2.0",
 		"product": map[string]any{
-			"name":   "barbacana",
+			"name":        "barbacana",
 			"vendor_name": "barbacana",
 		},
 	}

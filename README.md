@@ -52,9 +52,9 @@ docker run --rm -p 8080:8080 \
   ghcr.io/barbacana-waf/barbacana:latest
 ```
 
-That's it. Every protection is on by default. Barbacana listens on `:8080`, checks incoming requests against OWASP CRS (500+ rules), and forwards only safe traffic to your app running at `app:8000`. SQL injection, XSS, remote code execution, path traversal, and protocol attacks are all blocked by default.
+That's it. Most sensitive protections are on by default. Barbacana listens on `:8080`, checks incoming requests against OWASP CRS (500+ rules), and forwards only safe traffic to your app running at `app:8000`. SQL injection, XSS, remote code execution, path traversal, and protocol attacks are all blocked by default.
 
-And that minimalistic configuration works. Out of the box, with no tuning, Barbacana v0.10.1 scored **93.46%** on [GoTestWAF](https://github.com/wallarm/gotestwaf), an open-source WAF benchmark: it blocked 83% of attacks while allowing 91% of normal traffic, a strong balance between security and false positives. It also passes **99.75%** of [go-ftw](https://github.com/coreruleset/go-ftw), the official test suite from the OWASP CRS authors.
+That minimalistic configuration, without extra tuning, scored **93.46%** on [GoTestWAF](https://github.com/wallarm/gotestwaf), an open-source WAF benchmark: it blocked 83% of attacks while allowing 91% of normal traffic, a strong balance between security and false positives. It also passes **99.75%** of [go-ftw](https://github.com/coreruleset/go-ftw), the official test suite from the OWASP CRS authors.
 
 
 ## Why Barbacana?
@@ -65,7 +65,7 @@ And that minimalistic configuration works. Out of the box, with no tuning, Barba
 
 **One container, nothing else.** No databases, no dashboards, no payments, no cloud accounts. Pull the image, point it at your app, done.
 
-**No learning curve.** Barbacana selects the rules that make your app safer, but skips the ones that bring more false positives. You can always tune them later: disable the ones that break your app, or enable the more aggressive rules if you want more protection. 
+**No learning curve.** Barbacana selects the rules that make your app safer, but skips the ones that bring more false positives. You can always tune them later: disable the ones that break your app, or enable the more aggressive rules if you want more protection.
 
 **Auto-HTTPS included.** Add a hostname and Barbacana provisions a [Let's Encrypt certificate](https://caddyserver.com/docs/automatic-https) automatically. HTTPS, HTTP-to-HTTPS redirect, and certificate renewal — zero configuration. No more excuses for leaving your app exposed over plain HTTP.
 
@@ -114,7 +114,7 @@ Routes are matched top-to-bottom:
 - **`uploads`** — paths under `/upload/*` accept multipart form data only, capped at 20 files per request and restricted to images and PDFs of 2MB each.
 - **`everything-else`** — a catch-all for the rest of the app.
 
-A `DELETE` request to `/api/users/123`? Blocked! An unwanted XML payload trying to exploit an SQL injection? Blocked! A PHP file upload with a double extension (`evil.php.pdf`)? Blocked! A request with an invalid `Content-Type`? Blocked! 
+A `DELETE` request to `/api/users/123`? Blocked! An unwanted XML payload trying to exploit an SQL injection? Blocked! A PHP file upload with a double extension (`evil.php.pdf`)? Blocked! A request with an invalid `Content-Type`? Blocked!
 
 ## Use it with an AI coding agent
 
@@ -135,9 +135,9 @@ The `skills` CLI is made by [vercel-labs](https://github.com/vercel-labs/skills)
 
 ## No application is 100% secure
 
-New attack techniques emerge constantly, and some threats — like volumetric DDoS, stolen credentials, or application logic flaws — operate at layers a WAF cannot stop. 
+New attack techniques emerge constantly, and some threats — like volumetric DDoS, stolen credentials, or application logic flaws — operate at layers a WAF cannot stop.
 
-What Barbacana does is apply a comprehensive set of 500+ detection rules, maintained by the [OWASP Core Rule Set](https://coreruleset.org) community — security researchers who have refined these patterns over two decades of real-world attacks. 
+What Barbacana does is apply a comprehensive set of 500+ detection rules, maintained by the [OWASP Core Rule Set](https://coreruleset.org) community — security researchers who have refined these patterns over two decades of real-world attacks.
 
 Barbacana makes sure those rules are always on, always current, and always between your application and the internet.
 

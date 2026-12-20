@@ -1,0 +1,4 @@
+version: v1beta1
+host: api.example.com
+routes:
+  - upstream: http://api:8000

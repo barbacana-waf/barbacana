@@ -196,14 +196,23 @@ func IDs() []int {
 // where the aggregator can read it.
 func PhaseSplit() (request, response []int) {
 	for _, r := range Rules {
-		switch r.ID / 1000 {
-		case 950, 951, 952, 953, 954, 955, 956, 959, 980:
+		if IsResponseRuleID(r.ID) {
 			response = append(response, r.ID)
-		default:
+		} else {
 			request = append(request, r.ID)
 		}
 	}
 	return request, response
+}
+
+// IsResponseRuleID reports whether a CRS rule ID belongs to a response-phase
+// rule file (RESPONSE-950 to RESPONSE-980).
+func IsResponseRuleID(id int) bool {
+	switch id / 1000 {
+	case 950, 951, 952, 953, 954, 955, 956, 959, 980:
+		return true
+	}
+	return false
 }
 
 // Lookup returns the canonical sub-protection name for a curated rule ID,

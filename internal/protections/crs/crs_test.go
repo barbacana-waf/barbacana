@@ -2,12 +2,16 @@ package crs
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/barbacana-waf/barbacana/internal/config"
+	"github.com/barbacana-waf/barbacana/internal/metrics"
 )
 
 func testRoute() config.Resolved {
@@ -18,6 +22,7 @@ func testRoute() config.Resolved {
 		Inspection: config.ResolvedInspection{
 			EvaluationTimeout:       5 * time.Second,
 			MaxInspectSize:          128 * 1024,
+			MaxResponseInspectSize:  32 * 1024,
 			MaxMemoryBuffer:         128 * 1024,
 			DecompressionRatioLimit: 100,
 			JSONDepth:               20,
@@ -41,7 +46,7 @@ func TestBuildSetupDirectivesWiresAllowedMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildSetupDirectives: %v", err)
 	}
-	want := "setvar:'tx.allowed_methods=GET POST PUT PATCH DELETE HEAD OPTIONS'"
+	want := "setvar:'tx.allowed_methods=|GET| |POST| |PUT| |PATCH| |DELETE| |HEAD| |OPTIONS|'"
 	if !strings.Contains(got, want) {
 		t.Errorf("setup directives missing %q\n--- got ---\n%s", want, got)
 	}
@@ -191,12 +196,12 @@ func TestRuleIDToSubProtection(t *testing.T) {
 		{955400, "web-shell-detection"},
 		{956100, "ruby-data-leakage-version-info"},
 		{956110, "ruby-data-leakage-source-code"},
-		{901000, ""},  // orchestration, not mapped
-		{955010, ""},  // 955 content-encoding gate (orchestration)
-		{955011, ""},  // 955 paranoia marker (orchestration)
-		{956010, ""},  // 956 content-encoding gate (orchestration)
-		{980099, ""},  // 980 correlation rule (orchestration)
-		{980170, ""},  // 980 correlation rule (orchestration)
+		{901000, ""}, // orchestration, not mapped
+		{955010, ""}, // 955 content-encoding gate (orchestration)
+		{955011, ""}, // 955 paranoia marker (orchestration)
+		{956010, ""}, // 956 content-encoding gate (orchestration)
+		{980099, ""}, // 980 correlation rule (orchestration)
+		{980170, ""}, // 980 correlation rule (orchestration)
 	}
 	for _, tc := range cases {
 		got := RuleIDToSubProtection(tc.ruleID)
@@ -252,3 +257,85 @@ func TestDisabledRuleIDsRubyDataLeakage(t *testing.T) {
 // SubProtectionCategory remains useful only against the legacy two-level
 // catalog while the legacy bridge survives. Phase 4 deletes both the
 // function and this test.
+
+// expiringCtx reports a deadline overrun from its second Err call on: the
+// first is the check after phase 1, the next is the one after phase 2.
+type expiringCtx struct {
+	context.Context
+	calls int
+}
+
+func (c *expiringCtx) Err() error {
+	c.calls++
+	if c.calls > 1 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// An overrun detected after the body phase is counted but does not block.
+func TestEvaluationTimeoutAfterBodyPhaseCountedNotBlocked(t *testing.T) {
+	route := testRoute()
+	route.ID = "overrun-body"
+	route.Inspection.EvaluationTimeout = 0 // keep the custom ctx unwrapped
+	eng, err := NewEngine(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(metrics.EvaluationTimeoutTotal.WithLabelValues("overrun-body"))
+	req := cleanRequest("/ok?a=1")
+	res := eng.Evaluate(&expiringCtx{Context: context.Background()}, req)
+	for _, d := range res.Decisions {
+		if d.Protection == "resource-limits-evaluation-timeout" {
+			t.Errorf("overrun after phase 2 blocked: %+v", d)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.EvaluationTimeoutTotal.WithLabelValues("overrun-body")); got != before+1 {
+		t.Errorf("waf_evaluation_timeout_total = %v, want %v", got, before+1)
+	}
+}
+
+// The response phase counts an overrun too, and does not block.
+func TestEvaluationTimeoutResponsePhaseCountedNotBlocked(t *testing.T) {
+	route := testRoute()
+	route.ID = "overrun-resp"
+	route.Inspection.EvaluationTimeout = time.Nanosecond
+	eng, err := NewEngine(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(metrics.EvaluationTimeoutTotal.WithLabelValues("overrun-resp"))
+	req := cleanRequest("/ok")
+	res := eng.EvaluateResponse(context.Background(), req, 200, http.Header{"Content-Type": {"text/plain"}}, []byte("hello"))
+	for _, d := range res.Decisions {
+		if d.Protection == "resource-limits-evaluation-timeout" {
+			t.Errorf("response overrun blocked: %+v", d)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.EvaluationTimeoutTotal.WithLabelValues("overrun-resp")); got != before+1 {
+		t.Errorf("waf_evaluation_timeout_total = %v, want %v", got, before+1)
+	}
+}
+
+// cleanRequest is a request no CRS rule interrupts.
+func cleanRequest(target string) *http.Request {
+	req := httptest.NewRequest("GET", target, nil)
+	req.Header.Set("User-Agent", "test-agent")
+	req.Header.Set("Accept", "*/*")
+	return req
+}
+
+// Evaluate switches rule 213003 off for a cut body through a method Coraza's
+// transaction has but its public interface does not declare. If an upgrade
+// drops it, cut JSON bodies would be blocked as malformed: fail here instead.
+func TestTransactionRemovesRules(t *testing.T) {
+	e, err := NewEngine(testRoute())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := e.waf.NewTransaction()
+	defer func() { _ = tx.Close() }()
+	if _, ok := tx.(ruleRemover); !ok {
+		t.Fatalf("%T has no RemoveRuleByID", tx)
+	}
+}

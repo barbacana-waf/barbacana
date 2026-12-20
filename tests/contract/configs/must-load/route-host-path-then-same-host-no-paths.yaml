@@ -1,0 +1,12 @@
+# Protects: host+path then the same host without paths is valid.
+version: v1beta1
+routes:
+  - id: api-v1
+    match:
+      hosts: [api.example.com]
+      paths: ["/v1/*"]
+    upstream: http://api:8000
+  - id: api-rest
+    match:
+      hosts: [api.example.com]
+    upstream: http://api-rest:8000

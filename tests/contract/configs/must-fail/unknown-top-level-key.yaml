@@ -1,0 +1,5 @@
+# expect-error: field bogus_key not found
+version: v1beta1
+bogus_key: true
+routes:
+  - upstream: http://app:8000

@@ -11,6 +11,7 @@ version: v1beta1              # schema version, required
 host: "api.example.com"        # Mode 1: one or more hostnames, auto-TLS
                                 # (also accepts a list: [a.example.com, b.example.com])
 port: 8080                     # Mode 3: behind LB (mutually exclusive with host)
+trusted_proxies: []            # optional CIDR ranges / IPs of the load balancers whose X-Forwarded-For is trusted
 data_dir: "/data/barbacana"    # optional, default "/data/barbacana"
 metrics_port: 9090             # optional, default 0 (disabled)
 health_port: 8081              # optional, default 0 (disabled)
@@ -36,6 +37,7 @@ type Config struct {
     Version     string     `yaml:"version"`
     Hosts       HostList   `yaml:"host"`
     Port        int        `yaml:"port"`
+    TrustedProxies []string `yaml:"trusted_proxies"`
     DataDir     string     `yaml:"data_dir"`
     MetricsPort int        `yaml:"metrics_port"`
     HealthPort  int        `yaml:"health_port"`
@@ -62,6 +64,7 @@ is internal.
 | `version` | yes | — | must be `v1beta1`; `v1alpha1` is still accepted (schema-identical) but deprecated and logs a warning at load |
 | `host` | no | — | string or list of strings; one or more valid hostnames, each unique; mutually exclusive with `port` and with any route-level `match.hosts` |
 | `port` | no | `8080` (only when no `host` and no route has `match.hosts`) | integer 1–65535; mutually exclusive with `host` and with any route-level `match.hosts` |
+| `trusted_proxies` | no | `[]` | list of CIDR ranges or single IP addresses; compiled to the Caddy server's `trusted_proxies`. Empty keeps the connection's peer address as the client address. When the peer is in the list, the client address is the rightmost IP in its `X-Forwarded-For` that is not itself a trusted proxy (values a client puts in the header are to the left of what the load balancer appends, so they are never used), and Caddy forwards `X-Forwarded-For`/`-Proto`/`-Host` from that peer instead of replacing them. The client address feeds the audit log (`src_endpoint`) and the `rate_limit` key `source.type: ip`. Startup warns when `port` is set, a rate limit is keyed by IP, and the list is empty |
 | `data_dir` | no | `/data/barbacana` | directory must be writable; stores TLS certificates and ACME state — mount as a persistent volume in containers |
 | `metrics_port` | no | `0` (disabled) | integer 0–65535; `0` disables the listener; when non-zero, must differ from `port` and `health_port` |
 | `health_port` | no | `0` (disabled) | integer 0–65535; `0` disables the listener; when non-zero, must differ from `port` and `metrics_port` |
@@ -72,6 +75,8 @@ is internal.
 | `routes` | yes | — | at least one route |
 
 ### Opt-in observability ports
+
+**Restart-only settings.** `metrics_port`, `health_port`, the whole `tracing` block and `audit_log.format` are read only at startup. A SIGHUP reload that changes any of them fails as a whole, applies nothing, and names the fields that need a restart.
 
 `metrics_port` and `health_port` default to `0`, which means the corresponding listener is **never started**: no port is opened, no endpoint is served. Audit logs go to stdout regardless and are always on.
 
@@ -168,7 +173,7 @@ global:
   accept:
     methods: [GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS]
     content_types: []                # empty = all; values are MIME types; gates which parsers run
-    max_body_size: 10MB
+    max_body_size: 10MB              # hard cap in every mode; each body is buffered in memory, so peak memory is roughly concurrent requests x max_body_size
     max_url_length: 8192
     max_header_size: 16KB
     max_header_count: 100
@@ -178,8 +183,9 @@ global:
   # Paranoia level and anomaly threshold are not user-configurable —
   # see docs/design/architecture.md and docs/design/security-evaluation.md.
   inspection:
-    evaluation_timeout: 50ms         # context deadline for rule evaluation
+    evaluation_timeout: 50ms         # measured budget for rule evaluation
     max_inspect_size: 128KB          # bytes of non-file body evaluated by rules
+    max_response_inspect_size: 128KB # bytes of each response body evaluated by rules
     max_memory_buffer: 128KB         # spool to disk above this
     decompression_ratio_limit: 100   # reject if uncompressed/compressed > ratio
     json_depth: 20                   # max nesting depth for JSON bodies
@@ -197,10 +203,10 @@ global:
   # ── Wire-level behavior ──────────────────────────────────
   protocol:
     slow_request_header_timeout: 10s
-    slow_request_min_rate_bps: 1024       # not applied yet
-    http2_max_concurrent_streams: 100
-    http2_max_continuation_frames: 32     # not applied yet
-    http2_max_decoded_header_bytes: 65536
+    slow_request_min_rate_bps: 1024       # bytes/s, average from the start of the body read; 0 = off
+    http2_max_concurrent_streams: 100     # deprecated, ignored
+    http2_max_continuation_frames: 32     # deprecated, ignored
+    http2_max_decoded_header_bytes: 65536 # deprecated, ignored
 
   # ── What the response carries ─────────────────────────────
   response_headers:
@@ -237,13 +243,14 @@ type Global struct {
 | `global.enable` | []string | `[]` | every entry must resolve to a catalog ID (L1, L2, or leaf); cannot literally collide with the same-level `disable` list |
 | `global.accept.methods` | []string | standard 7 | each must be a valid HTTP method |
 | `global.accept.content_types` | []string | `[]` (all) | each must be valid MIME type syntax |
-| `global.accept.max_body_size` | byte size | `10MB` | `> 0`, `<= 1GB` |
+| `global.accept.max_body_size` | byte size | `10MB` | `> 0`, `<= 1GB`. A larger body is refused with 413 in blocking mode. In detect_only, or with `request-validation-max-body-size` disabled, it is forwarded whole with only its first `max_body_size` bytes inspected; the rest is streamed, never buffered. Peak memory is roughly concurrent requests x `max_body_size` |
 | `global.accept.max_url_length` | int | `8192` | `>= 512`, `<= 65536` |
 | `global.accept.max_header_size` | byte size | `16KB` | `>= 4KB`, `<= 1MB` |
 | `global.accept.max_header_count` | int | `100` | `>= 10`, `<= 1000` |
 | `global.accept.require_host_header` | bool | `true` | — |
-| `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms` |
+| `global.inspection.evaluation_timeout` | duration | `50ms` | `>= 10ms`. A measured budget, not a hard stop: Coraza cannot be interrupted, so the real bound on evaluation work is input size (`max_inspect_size`). An evaluation that is past the budget after the request-header phase is blocked (`resource-limits-evaluation-timeout`). An overrun found after the request body phase, or in the response phase, only increments `waf_evaluation_timeout_total`: the verdict is already known and is not changed |
 | `global.inspection.max_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB` |
+| `global.inspection.max_response_inspect_size` | byte size | `128KB` | `> 0`, `<= 10MB`. How much of each response body the response-phase rules (data leakage, web shells) evaluate, on routes where one of them is enabled. Separate from `max_inspect_size` because it is paid on every response served: rule evaluation costs roughly 0.4ms of CPU per KB, so the default adds about 45ms to a response of 128KB or more (measured on a 1MB HTML page with one connection: 0.9ms uninspected, 12ms with a 32KB window). The default matches what v0.10.2 inspected; lower it on routes where response latency matters more. Bytes past the window are released uninspected (`waf_response_inspection_skipped_total{reason="overflow"}`): a leak further into the body is not caught. Raise it on routes whose error pages or data dumps are larger; disable the response leaves on routes that never need them |
 | `global.inspection.max_memory_buffer` | byte size | `128KB` | `> 0`, `<= 10MB` |
 | `global.inspection.decompression_ratio_limit` | int | `100` | `>= 1` |
 | `global.inspection.json_depth` | int | `20` | `>= 1`, `<= 1000` |
@@ -255,10 +262,10 @@ type Global struct {
 | `global.multipart.allowed_types` | []string | `[]` (all) | MIME type syntax |
 | `global.multipart.double_extension` | bool | `true` | — |
 | `global.protocol.slow_request_header_timeout` | duration | `10s` | `>= 1s` |
-| `global.protocol.slow_request_min_rate_bps` | int | `1024` | `>= 0`. **Not applied yet**: accepted and validated, but slow request bodies are not limited |
-| `global.protocol.http2_max_concurrent_streams` | int | `100` | `>= 1` |
-| `global.protocol.http2_max_continuation_frames` | int | `32` | `>= 1`. **Not applied yet**: accepted and validated, but the Go HTTP/2 server's own CONTINUATION limit applies |
-| `global.protocol.http2_max_decoded_header_bytes` | int | `65536` | `>= 4096` |
+| `global.protocol.slow_request_min_rate_bps` | int | `1024` | `>= 0`; `0` disables the rate check. Compiled to the Caddy server's `read_min_rate`: a request body whose average rate since the start of the read falls below this is cut off. Independently, Caddy's default `read_idle_timeout` (1 minute, not configurable here) cuts a body that stalls that long. Both apply to HTTP/1 and to HTTP/2 streams, through a deadline on the request body that is reset on every read, so a slow upload that keeps making progress is not cut by a total-time limit. A request without a body, such as a WebSocket upgrade, is not affected, and neither is a connection after it has been upgraded |
+| `global.protocol.http2_max_concurrent_streams` | int | `100` | `>= 1`. **Deprecated, ignored**: Caddy has no setting for it. Startup warns when set |
+| `global.protocol.http2_max_continuation_frames` | int | `32` | `>= 1`. **Deprecated, ignored**: the Go HTTP/2 server's own CONTINUATION limit applies. Startup warns when set |
+| `global.protocol.http2_max_decoded_header_bytes` | int | `65536` | `>= 4096`. **Deprecated, ignored**: Caddy only exposes `max_header_bytes`, which also covers HTTP/1. Startup warns when set |
 | `global.response_headers.inject` | map[string]string | `{}` | keys must be `response-headers-add-*` leaf IDs from the catalog |
 | `global.response_headers.strip_extra` | []string | `[]` | valid HTTP header names |
 | `global.openapi.shadow_api_logging` | bool | `true` | — |
@@ -269,7 +276,8 @@ type Global struct {
 | `global.rate_limit.source.key` | string | — | required when `source.type` is `header` |
 | `global.rate_limit.backend.type` | enum | `memory` | currently must be `memory` |
 | `global.rate_limit.backend.max_keys` | int | `100000` | `>= 1` |
-| `global.rate_limit.backend.ttl` | duration | `10m` | `>= 1s` |
+| `global.rate_limit.backend.ttl` | duration | — | **Deprecated, ignored**: still accepted (a startup warning is logged when set). An entry lives as long as the `window` after its last request. |
+| `global.rate_limit.source.type: ip` key | — | — | The client address (see `trusted_proxies`). An IPv4 client is keyed by its address, an IPv6 client by its /64 prefix. A `header` key longer than 64 bytes is replaced by its SHA-256 hex digest. |
 
 **Byte sizes** accept suffixes: `B`, `KB`, `MB`, `GB` (powers of 1024). Bare integers are bytes.
 **Durations** use Go's `time.ParseDuration` syntax: `500ms`, `10s`, `2m`, etc.
@@ -282,7 +290,7 @@ routes:
     match:                           # optional; if omitted, matches all requests
       hosts: [api.example.com]       # optional; default: match any host
       paths: ["/v1/*"]               # optional; default: match any path
-    upstream: http://backend:8000    # required
+    upstream: http://backend:8000    # required; http or https (TLS, certificate verified); scheme+host[:port] only
     upstream_timeout: 30s            # optional, default: 30s
 
     rewrite:                         # optional
@@ -369,12 +377,12 @@ type RewriteCfg struct {
 
 | Path | Type | Default | Validation |
 |---|---|---|---|
-| `routes[].id` | string | generated from first path | `^[a-z0-9][a-z0-9-]*$`, unique per config |
+| `routes[].id` | string | generated: first path, else first host, else `default` | explicit ids match `^[a-z0-9][a-z0-9-]*$`; the effective id (explicit or generated) must be unique per config, otherwise loading fails and asks for an explicit `id` |
 | `routes[].match` | object | match all | if present, at least one of `hosts` or `paths` must be set |
 | `routes[].match.hosts` | []string | `[]` (any) | each a valid hostname or wildcard (`*.example.com`) |
 | `routes[].match.paths` | []string | `[]` (any) | each starts with `/` |
 | `routes[].upstream` | URL string | — (required) | valid `http://` or `https://` URL |
-| `routes[].upstream_timeout` | duration | `30s` | `>= 1s`, `<= 600s` |
+| `routes[].upstream_timeout` | duration | `30s` | `>= 1s`, `<= 600s`. Bounds connecting to the upstream and waiting for its response headers (the transport's `dial_timeout` and `response_header_timeout`). It does not bound the response body |
 | `routes[].rewrite.strip_prefix` | string | none | must start with `/` |
 | `routes[].rewrite.add_prefix` | string | none | must start with `/` |
 | `routes[].rewrite.path` | string | none | must start with `/`; if set, `strip_prefix` and `add_prefix` are ignored |
@@ -396,6 +404,8 @@ type RewriteCfg struct {
 | `routes[].cors.max_age` | int (seconds) | `600` | `>= 0`, `<= 86400` |
 | `routes[].error_response.body` | string | — (use default JSON body) | Go `text/template`; only `{{.RequestID}}` and `{{.Timestamp}}` are exposed. Compiled at config-load time — a parse error fails validation. Status code and headers are not configurable; see `architecture.md` §"Error responses" |
 | `routes[].rate_limit` | object | inherit from `global.rate_limit` (or off) | when present, **replaces** the global block — no field-level merging |
+
+The scheme and host of each OpenAPI `servers` entry are ignored, since the route's host and upstream come from this config. The base path is kept: with `https://api.example.com/v1` (or `/v1`), an operation at `/things` matches requests to `/v1/things`. The path checked is the one sent upstream, after any `rewrite`. This applies to top-level, per-path and per-operation servers. Security requirements in the spec are not evaluated: Barbacana does not check credentials, so a spec that declares `security` validates like one that does not.
 
 ## The `disable` and `enable` lists
 
@@ -481,28 +491,35 @@ the inject map carries the value.
 
 - If empty (default), all parsers are active.
 - If set to `[application/json]`, only the JSON parser runs. XML parsing, multipart parsing, and form-urlencoded parsing are all skipped. XML-related inspection knobs (`xml_depth`, `xml_entities`) have no effect.
-- A POST with a Content-Type not in the accept list is rejected with `415 Unsupported Media Type`.
+- A request with a body (any method, decided by its framing) whose Content-Type is not in the accept list, or cannot be parsed, is rejected with `415 Unsupported Media Type`. Media types are compared case-insensitively, ignoring parameters; configured values are lowercased when the config is resolved.
 - The `multipart` section is only active if `content_types` includes `multipart/form-data`.
 
 This is both a security control (rejecting unexpected content types) and a performance optimization (skipping unnecessary parsers).
 
 ## Route matching precedence
 
-When a request arrives:
+Routes are tried in the order they appear in the config. The first route that matches handles the request, and the routes below it are not looked at. Barbacana does not reorder routes.
 
-1. If a route has no `match` block, it matches everything.
-2. Filter routes whose `match.hosts` matches the request `Host` header. Empty `hosts` matches any host.
-3. Among survivors, select the route whose `match.paths` has the most specific match.
-4. Specificity: literal path > longer prefix > shorter prefix. `/v1/users/profile` beats `/v1/users/*` beats `/v1/*` beats `/*`.
-5. Ties are resolved by source order (earlier wins). The compiler warns when ties exist.
-6. If no route matches, the request is rejected with `404 Not Found`. There is no default route — explicit routing is part of principle 3 (path-first).
+1. **What matches.** A route handles a request when both the host and the path fit:
+   - `match.hosts` lists the hosts the route serves. Leave it out to serve every host.
+   - `match.paths` lists the paths the route serves. Leave it out to serve every path.
+   - A route with no `match` at all serves every request.
+2. **Specific routes go first.** Put `/admin/*` above `/*`, and `api.example.com` above `*.example.com`. The general route still serves everything the specific one does not.
+3. **Unreachable routes are an error.** If a route above already catches every request a route below could get, the lower route would never run, and Barbacana refuses to load the config. Example: `/*` above `/admin/*`, because every `/admin/...` request is taken by `/*`. The error names both routes and says which one to move up.
+   - Exactly when: the upper route covers every host of the lower one (it has no `hosts`, the same host, or a `*.` wildcard over it) and every path (it has no `paths`, the same path, or a pattern ending in `*` that is a prefix of it). Partial overlap is not an error.
+4. **No route, 404.** A request that matches no route gets `404 Not Found` with a small JSON body. There is no hidden default route (principle 3, path-first); to catch everything else, add a route without `match` at the end.
 
 Host matching:
 - Exact: `api.example.com`
 - Suffix wildcard: `*.example.com` matches `foo.example.com` but not `example.com`
 - Case-insensitive
 
-Path matching uses glob syntax: `*` matches a single segment, `**` matches any number of segments. Trailing slashes are normalized.
+Path matching:
+- Exact: `/health` matches only `/health` (not `/health/`)
+- Prefix: a trailing `*` matches anything after it, across segments: `/admin/*` matches `/admin/users` and `/admin/users/42`
+- Suffix: a leading `*` matches the end of the path: `*.php`
+- A `*` elsewhere matches within one segment: `/users/*/profile`
+- Case-insensitive
 
 ## Tracing
 
@@ -551,7 +568,7 @@ audit_log:
 |---|---|---|
 | `audit_log.format` | `ocsf` | `ocsf`, `ecs` |
 
-Format choice is process-wide. Rotating between OCSF and ECS requires a config reload; one running process never mixes the two formats.
+Format choice is process-wide. Changing the format requires a restart (a reload that changes it fails); one running process never mixes the two formats.
 
 **Breaking change in this release**: the previous flat audit log shape (`matched_protections`, `matched_rules`, `cwe`) has been removed from the document root. Operators upgrading must set `audit_log.format` and translate dashboards/detection rules to either OCSF or ECS field names. The original field names are preserved verbatim under the vendor `barbacana.*` namespace on both formats (`barbacana.matched_protections`, `barbacana.matched_rules`, `barbacana.cwe`) for jq/grep workflows; there is no `legacy` format value. See `docs/design/architecture.md` audit-log section for full field examples.
 
@@ -559,7 +576,7 @@ Format choice is process-wide. Rotating between OCSF and ECS requires a config r
 
 The main config file contains `global` and optionally `routes`. Every file in `routes.d/` contributes a `routes:` list. Semantics:
 
-- Files load in lexicographic order. Ordering matters only for tie-breaking, but teams should not rely on it.
+- Files load in lexicographic order, and routes keep that order after the main file's routes. Order decides which route wins (first match), so the shadowing check in "Route matching precedence" applies across files.
 - Each file is parsed independently. A parse error in one file fails the entire reload.
 - Route IDs must be unique across the main file plus all `routes.d/` files.
 - `routes.d/` files may **not** redefine `global`. Any `global:` key in those files is a validation error.

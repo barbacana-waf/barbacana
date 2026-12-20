@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/barbacana-waf/barbacana/internal/config"
+	"github.com/barbacana-waf/barbacana/internal/protections"
 )
 
 func multipartCfg() config.Resolved {
@@ -142,4 +143,78 @@ func TestHasDoubleExtension(t *testing.T) {
 
 func init() {
 	_ = strings.TrimSpace // prevent unused import
+}
+
+func TestMultipartMalformedBlocked(t *testing.T) {
+	const ct = "multipart/form-data; boundary=XB"
+	bad := "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\nnot a header\r\n\r\nx\r\n" +
+		"--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nok\r\n--XB--\r\n"
+	for name, tt := range map[string]struct{ ct, body string }{
+		"malformed header":   {ct, bad},
+		"no boundary":        {"multipart/form-data", "--XB\r\n\r\nx\r\n--XB--\r\n"},
+		"missing terminator": {ct, "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mv := NewMultipartValidator(multipartCfg())
+			r := httptest.NewRequest("POST", "/upload", strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", tt.ct)
+			if d := mv.Validate(context.Background(), r); !d.Block || d.Protection != MalformedBody {
+				t.Errorf("got %+v, want a %s block", d, MalformedBody)
+			}
+			cfg := multipartCfg()
+			cfg.Disable = map[string]bool{MalformedBody: true}
+			r = httptest.NewRequest("POST", "/upload", strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", tt.ct)
+			if d := NewMultipartValidator(cfg).Validate(context.Background(), r); d.Block {
+				t.Errorf("disabled leaf still blocked: %+v", d)
+			}
+		})
+	}
+}
+
+// untypedFileBody builds a multipart body whose file part has no Content-Type.
+func untypedFileBody(filename string) (*bytes.Buffer, string) {
+	body := &bytes.Buffer{}
+	w := multipart.NewWriter(body)
+	part, _ := w.CreatePart(map[string][]string{
+		"Content-Disposition": {fmt.Sprintf(`form-data; name="file"; filename=%q`, filename)},
+	})
+	_, _ = part.Write([]byte("data"))
+	_ = w.Close()
+	return body, w.FormDataContentType()
+}
+
+func validateUntyped(cfg config.Resolved, filename string) protections.Decision {
+	body, ct := untypedFileBody(filename)
+	r := httptest.NewRequest("POST", "/upload", body)
+	r.Header.Set("Content-Type", ct)
+	return NewMultipartValidator(cfg).Validate(context.Background(), r)
+}
+
+func TestMultipartAllowedTypesUntypedUnknownExtension(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png", "image/jpeg"}
+	for _, name := range []string{"payload", "payload.zzzunknown"} {
+		d := validateUntyped(cfg, name)
+		if !d.Block || d.Protection != MultipartAllowedTypes {
+			t.Errorf("%s: expected type block, got: %+v", name, d)
+		}
+	}
+}
+
+func TestMultipartAllowedTypesUntypedKnownExtension(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png", "image/jpeg"}
+	if d := validateUntyped(cfg, "pic.png"); d.Block {
+		t.Errorf("allowed extension should pass, got: %+v", d)
+	}
+}
+
+func TestMultipartAllowedTypesDisabled(t *testing.T) {
+	cfg := multipartCfg()
+	cfg.Multipart.AllowedTypes = []string{"image/png"}
+	cfg.Disable[MultipartAllowedTypes] = true
+	if d := validateUntyped(cfg, "payload"); d.Block {
+		t.Errorf("disabled leaf must not block, got: %+v", d)
+	}
 }

@@ -156,7 +156,7 @@ func groupRequestValidation() Group {
 		Leaves: []Leaf{
 			{ID: "request-validation-max-body-size", Default: On, CWE: []int{400, 770}, RuleIDs: []string{"native"}, Status: 413,
 				WhatItDoes: "Maximum request-body size; returns 413 on violation.",
-				WhyDisable: "Disable for routes with intentionally large bodies. A chunked body (no Content-Length) over max_body_size is still refused, even with this disabled and in detect-only mode, because it cannot be inspected or forwarded without buffering all of it; raise accept.max_body_size instead."},
+				WhyDisable: "Disable for routes with intentionally large bodies. A body over max_body_size is then forwarded whole, but only its first max_body_size bytes are inspected; the rest is streamed to the upstream unread. Raising accept.max_body_size is the safer option where the bodies are small enough."},
 			{ID: "request-validation-max-url-length", Default: On, CWE: []int{400}, RuleIDs: []string{"native"}, Status: 414,
 				WhatItDoes: "Maximum URL length; returns 414 on violation.",
 				WhyDisable: "Disable for routes with very long URLs — for example, legacy GET-with-many-params APIs."},
@@ -176,11 +176,11 @@ func groupRequestValidation() Group {
 				WhatItDoes: "Host header required; returns 400 on violation.",
 				WhyDisable: "Disable for legacy clients without Host header (HTTP/1.0 only)."},
 			{ID: "request-validation-require-content-type", Default: On, CWE: []int{20}, RuleIDs: []string{"native"}, Status: 415,
-				WhatItDoes: "Content-Type required for POST/PUT/PATCH; returns 415 on violation.",
+				WhatItDoes: "A request that carries a body (any method) must declare a parseable Content-Type; returns 415 when it is missing or malformed, or not in accept.content_types.",
 				WhyDisable: "Disable for routes that accept bodies without content-type. Rare."},
 			{ID: "request-validation-slow-clients", Default: On, CWE: []int{400}, RuleIDs: []string{"native"},
-				WhatItDoes: "Partially enforced: applies to every route and cannot be disabled, and slow bodies are not limited because protocol.slow_request_min_rate_bps is not applied yet. Slow-request DoS protection — drops connections that do not finish sending headers within protocol.slow_request_header_timeout (Slowloris).",
-				WhyDisable: "For environments with slow legitimate clients, for example low-bandwidth IoT, raise protocol.slow_request_header_timeout; disabling the leaf has no effect."},
+				WhatItDoes: "Partially enforced: applies to every route and cannot be disabled, and is applied by the HTTP server's timeouts rather than by code that raises this leaf, so a cut-off connection produces no audit entry or blocked-request metric. Slow-request DoS protection — drops connections that do not finish sending headers within protocol.slow_request_header_timeout (Slowloris), request bodies that stall for 1 minute (a fixed idle limit), and bodies whose average rate since the start of the read is below protocol.slow_request_min_rate_bps.",
+				WhyDisable: "For environments with slow legitimate clients, for example low-bandwidth IoT, raise protocol.slow_request_header_timeout or lower protocol.slow_request_min_rate_bps (0 disables the rate check); disabling the leaf has no effect."},
 		},
 	}
 }

@@ -1,0 +1,7 @@
+# Protects: a route with a disable list of canonical protection names.
+version: v1beta1
+routes:
+  - upstream: http://app:8000
+    disable:
+      - php-injection
+      - cross-site-scripting

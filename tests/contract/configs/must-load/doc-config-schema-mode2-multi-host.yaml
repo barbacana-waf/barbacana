@@ -1,0 +1,8 @@
+version: v1beta1
+routes:
+  - match:
+      hosts: [api.example.com]
+    upstream: http://api:8000
+  - match:
+      hosts: [admin.example.com]
+    upstream: http://admin:8000

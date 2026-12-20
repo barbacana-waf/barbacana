@@ -1,0 +1,5 @@
+# expect-error: must be >= 1s
+version: v1beta1
+routes:
+  - upstream: http://app:8000
+    upstream_timeout: 0s

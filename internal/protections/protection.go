@@ -29,6 +29,7 @@ type Decision struct {
 	MatchedRules []int    // CRS rule IDs that fired; empty for native protections
 	Status       int      // HTTP status; 0 = use StatusFor(Protection)
 	CWE          []string // pre-formatted CWE IDs (e.g. "CWE-400"); nil = use CWEForProtection(Protection)
+	Allow        []string // methods for the Allow header of a 405 response
 }
 
 // Allow returns a passing decision.

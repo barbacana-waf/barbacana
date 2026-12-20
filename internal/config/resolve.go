@@ -5,7 +5,6 @@ import (
 	"strings"
 	"text/template"
 	"time"
-
 )
 
 // ResolveTracing collapses the YAML tracing block into the struct
@@ -59,10 +58,7 @@ func Resolve(c *Config) ([]Resolved, error) {
 
 func resolveRoute(r Route, g *Global) (Resolved, error) {
 	var res Resolved
-	res.ID = r.ID
-	if res.ID == "" && r.Match != nil && len(r.Match.Paths) > 0 {
-		res.ID = sanitizeID(r.Match.Paths[0])
-	}
+	res.ID = EffectiveID(r)
 	res.Match = r.Match
 	res.Upstream = r.Upstream
 	res.Rewrite = r.Rewrite
@@ -230,6 +226,9 @@ func mergeInspection(route *InspectionCfg, global *InspectionCfg) InspectionCfg 
 	if route.MaxInspectSize != "" {
 		out.MaxInspectSize = route.MaxInspectSize
 	}
+	if route.MaxResponseInspectSize != "" {
+		out.MaxResponseInspectSize = route.MaxResponseInspectSize
+	}
 	if route.MaxMemoryBuffer != "" {
 		out.MaxMemoryBuffer = route.MaxMemoryBuffer
 	}
@@ -293,7 +292,7 @@ func resolveResponseHeaders(route *ResponseHeaderCfg, global *ResponseHeaderCfg)
 func resolveAccept(a AcceptCfg) (ResolvedAccept, error) {
 	var ra ResolvedAccept
 	ra.Methods = a.Methods
-	ra.ContentTypes = a.ContentTypes
+	ra.ContentTypes = lowerTrim(a.ContentTypes)
 	var err error
 	ra.MaxBodySize, err = parseByteSize(a.MaxBodySize)
 	if err != nil {
@@ -322,6 +321,10 @@ func resolveInspection(ins InspectionCfg) (ResolvedInspection, error) {
 	if err != nil {
 		return ri, fmt.Errorf("inspection.max_inspect_size: %w", err)
 	}
+	ri.MaxResponseInspectSize, err = parseByteSize(ins.MaxResponseInspectSize)
+	if err != nil {
+		return ri, fmt.Errorf("inspection.max_response_inspect_size: %w", err)
+	}
 	ri.MaxMemoryBuffer, err = parseByteSize(ins.MaxMemoryBuffer)
 	if err != nil {
 		return ri, fmt.Errorf("inspection.max_memory_buffer: %w", err)
@@ -342,7 +345,7 @@ func resolveMultipart(m MultipartCfg) (ResolvedMultipart, error) {
 		return rm, fmt.Errorf("multipart.file_size: %w", err)
 	}
 	rm.FileSize = bs
-	rm.AllowedTypes = m.AllowedTypes
+	rm.AllowedTypes = lowerTrim(m.AllowedTypes)
 	rm.DoubleExtension = *m.DoubleExtension
 	return rm, nil
 }
@@ -359,6 +362,24 @@ func resolveProtocol(p ProtocolCfg) (ResolvedProtocol, error) {
 	rp.HTTP2MaxContinuationFrames = *p.HTTP2MaxContinuationFrames
 	rp.HTTP2MaxDecodedHeaderBytes = *p.HTTP2MaxDecodedHeaderBytes
 	return rp, nil
+}
+
+// EffectiveID is the ID a route runs under: the explicit id if set, else one
+// generated from its first path, else from its first host, else "default".
+// Validation, resolution and compilation all use it, so they cannot disagree.
+func EffectiveID(r Route) string {
+	if r.ID != "" {
+		return r.ID
+	}
+	if r.Match != nil {
+		if len(r.Match.Paths) > 0 {
+			return sanitizeID(r.Match.Paths[0])
+		}
+		if len(r.Match.Hosts) > 0 {
+			return strings.ToLower(r.Match.Hosts[0])
+		}
+	}
+	return "default"
 }
 
 func sanitizeID(path string) string {
@@ -386,6 +407,19 @@ func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
 		out[k] = v
+	}
+	return out
+}
+
+// lowerTrim returns a copy of types, trimmed and lowercased: media types are
+// compared case-insensitively, against a lowercased request value.
+func lowerTrim(types []string) []string {
+	if types == nil {
+		return nil
+	}
+	out := make([]string, len(types))
+	for i, t := range types {
+		out[i] = strings.ToLower(strings.TrimSpace(t))
 	}
 	return out
 }

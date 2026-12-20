@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -67,6 +68,10 @@ func (h *Handler) runStage(ctx context.Context, w http.ResponseWriter, r *http.R
 	// will need a per-protection retry hint (e.g. on Decision).
 	if code == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(h.resolved.RateLimit)))
+	}
+	// RFC 9110 §15.5.6: a 405 response must list the allowed methods.
+	if code == http.StatusMethodNotAllowed && len(out.block.Allow) > 0 {
+		w.Header().Set("Allow", strings.Join(out.block.Allow, ", "))
 	}
 	metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "blocked").Inc()
 	metrics.RequestsBlockedTotal.WithLabelValues(h.resolved.ID, out.block.Protection).Inc()

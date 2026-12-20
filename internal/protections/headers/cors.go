@@ -61,6 +61,17 @@ func (ch *CORSHandler) SetCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	if ch == nil {
 		return
 	}
+	// The route's cors block is authoritative: drop whatever CORS policy
+	// the upstream set before applying ours.
+	for k := range w.Header() {
+		if strings.HasPrefix(http.CanonicalHeaderKey(k), "Access-Control-") {
+			w.Header().Del(k)
+		}
+	}
+	// The CORS headers depend on the request's Origin, including when it
+	// is absent or not allowed and none are set: without Vary, a cache can
+	// serve that response to an allowed origin.
+	addVaryOrigin(w.Header())
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return
@@ -97,7 +108,7 @@ func (ch *CORSHandler) setOriginHeader(w http.ResponseWriter, origin string) {
 	// Never reflect * when credentials are involved.
 	if ch.cfg.AllowCredentials != nil && *ch.cfg.AllowCredentials {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Vary", "Origin")
+		addVaryOrigin(w.Header())
 		return
 	}
 	// Check if wildcard is in the allow list.
@@ -108,7 +119,7 @@ func (ch *CORSHandler) setOriginHeader(w http.ResponseWriter, origin string) {
 		}
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Vary", "Origin")
+	addVaryOrigin(w.Header())
 }
 
 func (ch *CORSHandler) allowMethods() []string {
@@ -116,4 +127,17 @@ func (ch *CORSHandler) allowMethods() []string {
 		return ch.cfg.AllowMethods
 	}
 	return []string{"GET"}
+}
+
+// addVaryOrigin adds Origin to Vary, keeping existing values and avoiding duplicates.
+func addVaryOrigin(h http.Header) {
+	for _, v := range h.Values("Vary") {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "*" || strings.EqualFold(t, "Origin") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Origin")
 }

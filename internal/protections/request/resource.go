@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"io"
@@ -70,7 +71,12 @@ func (rv *ResourceValidator) CheckDecompression(ctx context.Context, r *http.Req
 			return protections.Allow()
 		}
 	case "deflate":
-		reader = flate.NewReader(bytes.NewReader(compressedBody))
+		// HTTP's deflate coding is the zlib format; some clients send raw
+		// deflate, so fall back to it when there is no valid zlib header.
+		reader, err = zlib.NewReader(bytes.NewReader(compressedBody))
+		if err != nil {
+			reader = flate.NewReader(bytes.NewReader(compressedBody))
+		}
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -146,4 +152,3 @@ func (rv *ResourceValidator) SpoolBody(r *http.Request) ([]byte, func(), error) 
 	}
 	return combined, cleanup, nil
 }
-

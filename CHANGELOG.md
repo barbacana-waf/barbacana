@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-20
+
+### Breaking changes
+
+Most configurations need no change. Check these:
+
+- Two routes can no longer share an ID, and a route hidden behind an earlier one is an error. `barbacana --validate` tells you which routes to fix.
+- Requests that match no route get 404 instead of an empty 200.
+- Upstream URLs take only scheme, host and port. `https://` upstreams now use TLS.
+- Some malformed request bodies that used to pass are now rejected.
+
+### Security
+
+**Request bodies**
+
+- Bodies that can't be read or parsed (broken chunked encoding, malformed multipart, an invalid Content-Type) are rejected instead of passing uninspected.
+- `accept.max_body_size` now limits how much of any body is read, so a single request can't exhaust memory.
+- Percent-encoded base64 values in forms are now decoded and inspected.
+- JSON key limits count keys correctly, and deflate-compressed bodies are checked.
+- With `multipart.allowed_types` set, a file with no recognisable type is rejected.
+
+**Requests and routes**
+
+- Paths with `..` segments are blocked, including encoded ones.
+- Clients that send the body very slowly are cut off: `slow_request_min_rate_bps` now works.
+- A route's `cors` block now overrides CORS headers sent by the upstream.
+- OpenAPI errors are classified by type, and a method the spec doesn't declare gets 405 with an `Allow` header.
+
+**Dependencies**
+
+- Coraza v3.8.2, with its security fixes. XML bodies with entities such as `&nbsp;` are now rejected; use `&#160;` instead.
+- Go 1.27.5 and `golang.org/x/net` v0.65.0.
+
+### Added
+
+- `trusted_proxies`: behind a load balancer, logs and rate limits use the real client IP.
+- `inspection.max_response_inspect_size` (default 128KB): how much of each response is inspected.
+- Metric `waf_response_inspection_skipped_total`: responses that could not be inspected, by reason.
+
+### Changed
+
+- Rate limiting uses less memory, and IPv6 clients share one limit per /64. `rate_limit.backend.ttl` is ignored.
+- HTTP/3 is served again in the auto-TLS modes. Three `http2_*` settings that never took effect are deprecated.
+- `waf_body_inspection_skipped_total` now counts rejected unreadable bodies.
+- OpenAPI validation no longer adds the spec's default values to requests.
+- CRS v4.31.0, and all Go modules, tools and CI actions updated.
+
+### Fixed
+
+- Large and compressed responses are inspected instead of skipped.
+- Server-sent events and other streams reach the client right away.
+- In the auto-TLS modes, plain HTTP is redirected to HTTPS instead of proxied.
+- `upstream_timeout` now works.
+- In `detect_only`, or with `request-validation-max-body-size` disabled, a chunked body over `accept.max_body_size` is inspected up to the limit and forwarded instead of refused.
+- OpenAPI specs that use `security` or `servers` no longer block every request.
+- Metrics no longer count a request twice, and detections in `detect_only` are audited.
+- Metrics and logs for routes without an `id` now show the route's host, or `default`, instead of an empty name.
+- A reload that changes a startup-only setting fails and says a restart is needed.
 
 ## [0.10.2] - 2026-11-15
 

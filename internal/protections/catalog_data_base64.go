@@ -18,7 +18,7 @@ func groupBase64Decoding() Group {
 				WhyDisable: "Disable for endpoints where bodies legitimately embed base64 (file-upload metadata, signed payloads, multipart inline images) and the false-positive cost is real."},
 			{ID: "base64-decoding-flood", Default: On, CWE: []int{400}, RuleIDs: []string{"native"},
 				WhatItDoes: "Blocks requests that contain more than 50 successfully-decoded base64 values across the path, parameters, and body. Bounds the cost of the decoding stage and catches obvious decoder-flood DoS attempts.",
-				WhyDisable: "Disable only on routes that legitimately receive many small base64-encoded values per request (rare) and where the per-request decoding work is acceptable."},
+				WhyDisable: "Disable only on routes that legitimately receive many small base64-encoded values per request (rare) and where the per-request decoding work is acceptable. With the leaf disabled the stage decodes up to 1000 values per request and logs a warning when a request has more; the rest are not decoded."},
 		},
 	}
 }

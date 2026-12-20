@@ -1,0 +1,15 @@
+# Protects: deprecated-but-accepted keys keep loading (deprecation policy).
+version: v1beta1
+global:
+  protocol:
+    http2_max_concurrent_streams: 100
+  rate_limit:
+    requests: 100
+    window: 1m
+    source:
+      type: ip
+    backend:
+      type: memory
+      ttl: 5m
+routes:
+  - upstream: http://app:8000

@@ -1,0 +1,11 @@
+# Protects: a prefix route then a route with one covered and one uncovered path is valid.
+version: v1beta1
+routes:
+  - id: admin
+    match:
+      paths: ["/admin/*"]
+    upstream: http://admin:8000
+  - id: mixed
+    match:
+      paths: ["/admin/users", "/other"]
+    upstream: http://app:8000

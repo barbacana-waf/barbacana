@@ -2,6 +2,8 @@ package ratelimit
 
 import (
 	"context"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -211,17 +213,65 @@ func TestLRUEviction(t *testing.T) {
 }
 
 func TestTTLEviction(t *testing.T) {
-	ttl := 50 * time.Millisecond
-	l := newTestLimiter(10, time.Second, 100, ttl)
+	// The idle lifetime is the window (backend.ttl is ignored).
+	window := time.Second
+	l := newTestLimiter(10, window, 100, time.Minute)
 	ctx := context.Background()
 
 	l.Allow(ctx, "idle-key") //nolint:errcheck
 
 	// ttlcache evicts lazily on Get even without Start(); sleeping past TTL
 	// guarantees the next Get sees an expired item and returns nil.
-	time.Sleep(ttl * 3)
+	time.Sleep(window + 200*time.Millisecond)
 
 	if item := l.cache.Get("idle-key"); item != nil {
 		t.Fatal("idle key should have been evicted after TTL")
+	}
+}
+
+// A key's idle lifetime equals the window, whatever backend.ttl says, so
+// an entry cannot expire and restore the quota inside the window.
+func TestEntryLifetimeEqualsWindow(t *testing.T) {
+	for _, window := range []time.Duration{time.Minute, 30 * time.Minute} {
+		l := newTestLimiter(1, window, 100, time.Second)
+		if _, err := l.Allow(context.Background(), "k"); err != nil {
+			t.Fatal(err)
+		}
+		item := l.cache.Get("k")
+		if item == nil {
+			t.Fatal("entry missing right after the request")
+		}
+		if got := item.TTL(); got != window {
+			t.Errorf("window %v: entry TTL = %v, want the window", window, got)
+		}
+	}
+}
+
+func TestQuotaNotRestoredByIdleShorterThanWindow(t *testing.T) {
+	l := newTestLimiter(1, 3*time.Second, 100, time.Second) // ttl would be 1s
+	ctx := context.Background()
+	if ok, _ := l.Allow(ctx, "k"); !ok {
+		t.Fatal("first request must be allowed")
+	}
+	time.Sleep(1500 * time.Millisecond) // longer than ttl, shorter than window
+	if ok, _ := l.Allow(ctx, "k"); ok {
+		t.Fatal("quota restored inside the window")
+	}
+}
+
+// The first request for a key must not allocate room for `requests`
+// timestamps.
+func TestFirstRequestDoesNotPreallocate(t *testing.T) {
+	l := newTestLimiter(1_000_000, time.Minute, 1000, time.Minute)
+	ctx := context.Background()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 10; i++ {
+		_, _ = l.Allow(ctx, "key-"+strconv.Itoa(i))
+	}
+	runtime.ReadMemStats(&after)
+	// Preallocating would take 24 MB per key.
+	if per := (after.TotalAlloc - before.TotalAlloc) / 10; per > 64*1024 {
+		t.Errorf("first request allocated %d bytes per key, want far less than requests*24", per)
 	}
 }

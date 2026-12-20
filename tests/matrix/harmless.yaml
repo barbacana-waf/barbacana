@@ -1,0 +1,232 @@
+- name: jwt-bearer
+  place: header
+  header: Authorization
+  payload: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+  fast: true
+  notes: "a signed JWT in the Authorization header"
+- name: jwt-query
+  place: query
+  param: token
+  payload: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+  notes: "a JWT as a query value"
+- name: png-base64
+  place: json
+  param: image
+  payload: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+  fast: true
+  notes: "the base64 of a 1x1 PNG"
+- name: png-base64-form
+  place: form
+  param: avatar
+  payload: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+  notes: "the same image in a form field"
+- name: uuid-path
+  place: path
+  payload: "/v1/items/3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  fast: true
+  notes: "a UUID in a path segment"
+- name: uuid-query
+  place: query
+  param: id
+  payload: "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  notes: "a UUID as a query value"
+- name: email
+  place: form
+  param: email
+  payload: "alice.smith+news@example.com"
+  fast: true
+  notes: "an email address with a plus tag"
+- name: select-union-sentence
+  place: query
+  param: q
+  payload: "Please select a union representative for the meeting and report back"
+  fast: true
+  notes: "the words select and union in plain English"
+- name: dots-in-file-name
+  place: path
+  payload: "/v1.2/file..name.txt"
+  fast: true
+  notes: "dots inside a file name, no dot-dot segment"
+- name: nested-json
+  place: raw
+  request:
+    method: POST
+    path: /api/orders
+    headers: ["Content-Type: application/json"]
+    body: '{"order":{"id":42,"customer":{"name":"Ada","address":{"city":"London","zip":"N1 9GU"}},"items":[{"sku":"A-1","qty":2},{"sku":"B-7","qty":1}],"paid":true,"notes":null}}'
+  fast: true
+  notes: "a nested JSON document"
+- name: public-url
+  place: query
+  param: url
+  payload: "https://www.example.org/docs/page.html?lang=en&ref=home"
+  fast: true
+  notes: "a URL to a public https site"
+- name: markdown
+  place: json
+  param: text
+  payload: "# Release notes\n\nSome *emphasis*, a `code` word and a [link](https://example.org/a).\n\n- item one\n- item two\n"
+  fast: true
+  notes: "Markdown text with newlines"
+- name: date-range
+  place: query
+  param: range
+  payload: "2024-01-01/2024-12-31"
+  notes: "an ISO date range"
+- name: search-quotes
+  place: query
+  param: q
+  payload: "\"exact phrase\" and it's fine"
+  fast: true
+  notes: "a search query with double and single quotes"
+- name: accept-header
+  place: header
+  header: Accept
+  payload: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+  notes: "a browser Accept header"
+- name: user-agent
+  place: header
+  header: User-Agent
+  payload: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+  notes: "a browser User-Agent"
+- name: accept-language
+  place: header
+  header: Accept-Language
+  payload: "en-GB,en;q=0.9,pl;q=0.8"
+  notes: "a browser Accept-Language"
+- name: referer
+  place: header
+  header: Referer
+  payload: "https://www.example.com/search?q=running+shoes&page=2"
+  notes: "a Referer with a query string"
+- name: client-version
+  place: header
+  header: X-Client-Version
+  payload: "2.3.1 (build 5; linux)"
+  notes: "an app version header"
+- name: etag
+  place: header
+  header: If-None-Match
+  payload: "W/\"33a64df551425fcc55e4d42a148795d9f25f89d4\""
+  notes: "a weak ETag"
+- name: session-cookie
+  place: cookie
+  param: session
+  payload: "abc123def456ghi789"
+  fast: true
+  notes: "an opaque session id"
+- name: consent-cookie
+  place: cookie
+  param: consent
+  payload: "eyJhbmFseXRpY3MiOnRydWV9"
+  notes: "base64 of a small JSON consent record"
+- name: text-file-upload
+  place: raw
+  request:
+    method: POST
+    path: /upload
+    headers: ["Content-Type: multipart/form-data; boundary=mxb"]
+    body: |
+        --mxb
+        Content-Disposition: form-data; name="comment"
+
+        profile notes
+        --mxb
+        Content-Disposition: form-data; name="attachment"; filename="notes.txt"
+        Content-Type: text/plain
+
+        Meeting notes: ship the release on Thursday.
+        --mxb--
+  fast: true
+  notes: "a small text file with a text field"
+- name: name-apostrophe
+  place: form
+  param: name
+  payload: "Jean-Luc O'Brien"
+  fast: true
+  notes: "a name with an apostrophe"
+- name: price
+  place: form
+  param: amount
+  payload: "1,299.99 USD (incl. 20% VAT)"
+  notes: "a price with a percent sign"
+- name: address
+  place: form
+  param: address
+  payload: "221B Baker Street, London NW1 6XE"
+  notes: "a postal address"
+- name: phone
+  place: form
+  param: phone
+  payload: "+44 (0)20 7946 0958"
+  notes: "a phone number with plus and brackets"
+- name: file-name-spaces
+  place: query
+  param: file
+  payload: "annual report 2024 (final).pdf"
+  notes: "spaces and brackets in a file name"
+- name: long-number-string
+  place: json
+  param: account
+  payload: "12345678901234567890"
+  notes: "a long digit string"
+- name: hex-colour
+  place: query
+  param: colour
+  payload: "#ff00cc"
+  notes: "a hex colour"
+- name: long-base64-text
+  place: form
+  param: blob
+  payload: "TG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4g"
+  notes: "the base64 of 2.8 KB of plain English"
+- name: order-xml
+  place: xml
+  payload: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order xmlns=\"urn:example:orders\"><id>42</id><note>two coffees &amp; a bagel</note></order>"
+  fast: true
+  notes: "a small XML document"
+- name: drop-by-table
+  place: query
+  param: q
+  payload: "We will drop by the table at noon and pick one up"
+  notes: "the words drop and table in plain English"
+- name: windows-path
+  place: query
+  param: q
+  payload: "Save it as C:\\Users\\Public\\report.docx please"
+  notes: "a Windows path inside a sentence"
+- name: cli-flag
+  place: query
+  param: q
+  payload: "Use the --help flag to list the options"
+  notes: "a command-line flag in a sentence"
+- name: semver
+  place: query
+  param: version
+  payload: "v2.3.1-beta+build.5"
+  notes: "a version string with a plus"
+- name: ip-address-text
+  place: query
+  param: ip
+  payload: "192.168.1.10"
+  notes: "an IPv4 address as text"
+- name: unicode-text
+  place: json
+  param: text
+  payload: "Zażółć gęślą jaźń: café ☕ 日本語"
+  notes: "non-ASCII text"
+- name: maths
+  place: query
+  param: q
+  payload: "5 < 10 and 10 > 5"
+  notes: "comparison signs in a sentence"
+- name: percent-text
+  place: form
+  param: banner
+  payload: "Sale: 50% off, today only!"
+  notes: "a literal percent sign"
+- name: comma-list
+  place: query
+  param: colours
+  payload: "red,green,blue,yellow"
+  notes: "a comma separated list"

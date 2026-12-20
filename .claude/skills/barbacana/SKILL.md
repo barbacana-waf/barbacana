@@ -23,6 +23,7 @@ The principles that always apply live in `CLAUDE.md`; their full rationale is in
 | Understanding what protections exist (user-facing) | `barbacana --catalog` (or read `internal/protections/catalog_data_*.go`) |
 | Mapping protections to CRS rule IDs (implementation) | `internal/protections/catalog.go` (each leaf's `RuleIDs`) + `docs/design/protections-crs-mapping.md` |
 | Adding or modifying black-box tests | `docs/design/blackbox-tests.md` + `barbacana --catalog` |
+| Adding or modifying matrix tests (payload rows, disguises, harmless rows, gaps, baseline) | `docs/design/matrix-tests.md` + `barbacana --catalog` |
 | Working on nightly security scans (go-ftw, gotestwaf) or PL sweep | `docs/design/security-evaluation.md` |
 | Documentation site structure, content, or tooling | `docs/design/documentation.md` |
 | Release, packaging, versioning | `docs/design/deliverables.md` |
@@ -103,6 +104,7 @@ barbacana/
 │       ├── config-schema.md
 │       ├── testing.md
 │       ├── blackbox-tests.md
+│       ├── matrix-tests.md
 │       ├── documentation.md           # Documentation site strategy
 │       └── build.md
 ├── internal/                 # All Go packages (not importable by external code)
@@ -132,6 +134,7 @@ barbacana/
 │   │   ├── runner_test.go
 │   │   ├── upstream/
 │   │   └── scenarios/
+│   ├── matrix/              # Payload/disguise/harmless tables run against the binary
 │   └── e2e/                 # Container-based end-to-end tests (compose.yaml + hurl)
 └── deploy/
     └── helm/                # Helm chart

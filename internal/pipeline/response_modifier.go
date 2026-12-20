@@ -2,21 +2,32 @@ package pipeline
 
 import (
 	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
+	"strings"
+
+	"github.com/barbacana-waf/barbacana/internal/metrics"
+	"github.com/barbacana-waf/barbacana/internal/protections/crs"
 )
 
 // responseModifier intercepts the upstream response so the pipeline can
 //   - inject and strip security response headers (always),
-//   - buffer status/headers/body up to the route's MaxInspectSize so the
+//   - buffer status/headers/body up to the route's MaxResponseInspectSize so the
 //     WAF response phase can run on the result before any bytes leave
-//     the box (only when the route has a response-phase concern).
+//     the box.
 //
-// Buffering is bounded: once the body exceeds MaxInspectSize the
-// modifier flushes everything captured so far and switches to direct
-// passthrough. That preserves streaming semantics for large or
-// long-lived responses (SSE, file downloads) at the cost of skipping
-// response-phase WAF inspection for those paths — the same boundary
-// the request-phase already uses for body inspection.
+// Buffering happens only when the route has an enabled response-phase
+// leaf (the pipeline leaves buf nil otherwise) and only for responses
+// whose Content-Type the engine inspects (decided in WriteHeader).
+// Everything else, event streams included, passes straight through.
+//
+// Buffering is bounded: once the body exceeds MaxResponseInspectSize the
+// modifier hands the captured prefix to onOverflow, which evaluates it
+// and may replace the response, and otherwise flushes it and switches to
+// direct passthrough. The rest of the body is not inspected. The window is
+// separate from the request one (max_inspect_size) and smaller by default,
+// because rules over a response body cost CPU on every response served.
 type responseModifier struct {
 	http.ResponseWriter
 	handler     *Handler
@@ -29,13 +40,26 @@ type responseModifier struct {
 	// status whether or not the route opted into buffered inspection.
 	lastStatus int
 
-	// Buffering state — present only when the route has at least one
-	// active response-phase protection. nil-buf means passthrough.
-	buf            *bytes.Buffer
-	bufStatus      int
-	bufHeader      http.Header
-	bufLimit       int
+	// Buffering state — present only while the response is being held for
+	// inspection. nil-buf means passthrough.
+	buf             *bytes.Buffer
+	bufStatus       int
+	bufHeader       http.Header
+	bufLimit        int
 	overflowFlushed bool
+
+	// gzipped is true when the response is Content-Encoding: gzip: the
+	// buffered bytes are decompressed for evaluation and forwarded as they
+	// came. encoded is true for any other encoding except identity: that
+	// body is not evaluated, status and headers only.
+	gzipped bool
+	encoded bool
+
+	// onOverflow evaluates the buffered window when the body outgrows it
+	// and reports whether it replaced the response with a block, after
+	// which the rest of the body is discarded.
+	onOverflow func() (blocked bool)
+	blocked    bool
 }
 
 func (rm *responseModifier) WriteHeader(code int) {
@@ -76,7 +100,20 @@ func (rm *responseModifier) WriteHeader(code int) {
 		rm.handler.corsHandler.SetCORSHeaders(rm.ResponseWriter, rm.request)
 	}
 
+	if rm.buf != nil && !crs.InspectableContentType(rm.ResponseWriter.Header().Get("Content-Type")) {
+		// Not a type the engine inspects (event streams, downloads,
+		// images): release immediately instead of holding it.
+		rm.buf = nil
+		metrics.ResponseInspectionSkippedTotal.WithLabelValues(rm.handler.resolved.ID, "not_inspectable").Inc()
+	}
 	if rm.buf != nil {
+		switch strings.ToLower(strings.TrimSpace(rm.ResponseWriter.Header().Get("Content-Encoding"))) {
+		case "", "identity":
+		case "gzip", "x-gzip":
+			rm.gzipped = true
+		default:
+			rm.encoded = true
+		}
 		// Snapshot the resulting header map at the moment of WriteHeader
 		// so the response-phase pass sees exactly what the client would
 		// receive. The clone protects against later mutations to
@@ -92,17 +129,50 @@ func (rm *responseModifier) Write(b []byte) (int, error) {
 	if !rm.wroteHeader {
 		rm.WriteHeader(http.StatusOK)
 	}
+	if rm.blocked {
+		return len(b), nil
+	}
 	if rm.buf == nil || rm.overflowFlushed {
 		return rm.ResponseWriter.Write(b)
 	}
 	if rm.buf.Len()+len(b) > rm.bufLimit {
-		// Body too large to inspect; flush captured prefix and stream
-		// the rest. Response-phase WAF for this request is skipped.
+		// Body too large to buffer whole. Fill the window, evaluate it
+		// (status, headers and, unless encoded, the prefix), then either
+		// replace the response or release the prefix and stream the rest
+		// uninspected.
+		fill := rm.bufLimit - rm.buf.Len()
+		rm.buf.Write(b[:fill])
+		if !rm.encoded {
+			metrics.ResponseInspectionSkippedTotal.WithLabelValues(rm.handler.resolved.ID, "overflow").Inc()
+		}
+		if rm.onOverflow != nil && rm.onOverflow() {
+			rm.blocked = true
+			rm.buf = nil
+			return len(b), nil
+		}
 		rm.flushBuffered()
 		rm.overflowFlushed = true
-		return rm.ResponseWriter.Write(b)
+		n, err := rm.ResponseWriter.Write(b[fill:])
+		return fill + n, err
 	}
 	return rm.buf.Write(b)
+}
+
+// FlushError makes flush behaviour explicit instead of leaking through
+// Unwrap: nothing is sent while the response is buffered, and once it is in
+// passthrough the flush is forwarded. http.ResponseController prefers this
+// method over the one on the underlying writer.
+func (rm *responseModifier) FlushError() error {
+	if rm.buf != nil {
+		return nil
+	}
+	if !rm.wroteHeader {
+		rm.WriteHeader(http.StatusOK)
+		if rm.buf != nil {
+			return nil
+		}
+	}
+	return http.NewResponseController(rm.ResponseWriter).Flush()
 }
 
 func (rm *responseModifier) Unwrap() http.ResponseWriter {
@@ -133,12 +203,52 @@ func (rm *responseModifier) flushBuffered() {
 	rm.buf = nil
 }
 
-// bufferedResponse returns the buffered status, headers, and body for
-// response-phase inspection. Returns nil/empty values if buffering is
-// disabled or the modifier overflowed.
-func (rm *responseModifier) bufferedResponse() (status int, headers http.Header, body []byte, ok bool) {
-	if rm.buf == nil || rm.overflowFlushed {
-		return 0, nil, nil, false
+// gunzipWindow decompresses up to limit bytes of a buffered gzip body for
+// inspection. data may be a prefix of the stream (overflow), so a read that
+// ends early still returns what it produced. It returns nil when data is not
+// gzip at all.
+func gunzipWindow(data []byte, limit int) []byte {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil
 	}
-	return rm.bufStatus, rm.bufHeader, rm.buf.Bytes(), true
+	defer func() { _ = zr.Close() }()
+	out, _ := io.ReadAll(io.LimitReader(zr, int64(limit)))
+	return out
+}
+
+// restrictAcceptEncoding narrows the request's Accept-Encoding to what the
+// response phase can read back: gzip when the client offered it, otherwise
+// nothing. Without this the client picks an encoding the WAF cannot inspect
+// (br, zstd) and so switches response-body inspection off for itself.
+func restrictAcceptEncoding(h http.Header) {
+	// An explicit gzip entry decides; * applies only when gzip is not
+	// named (RFC 9110 §12.5.3), so "gzip;q=0, *" refuses gzip.
+	explicit, explicitOK, wildcardOK := false, false, false
+	for _, v := range h.Values("Accept-Encoding") {
+		for _, part := range strings.Split(v, ",") {
+			coding, params, _ := strings.Cut(part, ";")
+			coding = strings.ToLower(strings.TrimSpace(coding))
+			if coding != "gzip" && coding != "x-gzip" && coding != "*" {
+				continue
+			}
+			// q=0 (in any spelling: 0, 0.0, 0.000) means "not acceptable".
+			q := strings.ReplaceAll(strings.ToLower(params), " ", "")
+			ok := true
+			if v, found := strings.CutPrefix(q, "q="); found && strings.Trim(v, "0.") == "" {
+				ok = false
+			}
+			if coding == "*" {
+				wildcardOK = wildcardOK || ok
+				continue
+			}
+			explicit = true
+			explicitOK = explicitOK || ok
+		}
+	}
+	if explicitOK || (!explicit && wildcardOK) {
+		h.Set("Accept-Encoding", "gzip")
+		return
+	}
+	h.Del("Accept-Encoding")
 }

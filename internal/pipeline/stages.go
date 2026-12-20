@@ -26,51 +26,52 @@ import (
 
 // readBody buffers the request body for stages that need to inspect it.
 //
-// A declared-length body (Content-Length > 0) is read in full: the earlier
-// request validation already rejected an oversized one in blocking mode, and
-// truncating it here would break the framing forwarded to the upstream.
+// The read is capped at maxBodySize+1 bytes for every framing, so memory per
+// request is bounded whatever the mode and whether or not
+// request-validation-max-body-size is enabled. rest is nil when the whole body
+// was read. When the cap was hit, rest is the unread remainder: the caller
+// either refuses the request (body-size-guard in handler.go) or inspects the
+// bytes read and forwards them followed by rest, which is streamed, never
+// buffered.
+// r.ContentLength is left untouched: for chunked bodies it stays -1 on
+// purpose, as CRS's protocol rules (920180/920181) reason about it.
 //
-// An undeclared-length body (chunked) has not been bounded by anything yet,
-// so the read is capped at maxBodySize+1 bytes and oversized reports whether
-// the cap was hit; the caller then refuses the request (body-size-guard in
-// handler.go). r.ContentLength is left at -1 on purpose, as CRS's protocol
-// rules (920180/920181) reason about it.
-//
-// A read error yields no body and the request goes on uninspected (fail-open),
-// with the bytes already read put back in front of the remainder. It is
-// logged and counted (waf_body_inspection_skipped_total).
-func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, oversized bool) {
+// A read error (for example an invalid chunk-size line) is returned: the
+// message is broken, so the handler answers 400 in every mode and the request
+// goes no further. It is logged and counted (waf_body_inspection_skipped_total).
+func (h *Handler) readBody(ctx context.Context, r *http.Request) (body []byte, rest io.Reader, err error) {
 	if r.Body == nil || r.ContentLength == 0 {
-		return nil, false
+		return nil, nil, nil
 	}
 	maxBodySize := h.resolved.Accept.MaxBodySize
 	orig := r.Body
 
-	// bufferFailed returns the "could not inspect" result, having first
-	// restored the bytes already consumed from orig.
-	bufferFailed := func(read []byte, err error) ([]byte, bool) {
-		slog.WarnContext(ctx, "request body could not be buffered; forwarding without body inspection",
-			"err", err.Error())
-		metrics.BodyInspectionSkippedTotal.WithLabelValues(h.resolved.ID).Inc()
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), orig))
-		return nil, false
-	}
-
-	if r.ContentLength > 0 {
-		body, err := io.ReadAll(orig)
-		if err != nil {
-			return bufferFailed(body, err)
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		return body, false
-	}
-
-	body, err := io.ReadAll(io.LimitReader(orig, maxBodySize+1))
+	body, err = io.ReadAll(io.LimitReader(orig, maxBodySize+1))
 	if err != nil {
-		return bufferFailed(body, err)
+		slog.WarnContext(ctx, "request body could not be read; rejecting the request", "err", err.Error())
+		metrics.BodyInspectionSkippedTotal.WithLabelValues(h.resolved.ID).Inc()
+		return nil, nil, err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	return body, int64(len(body)) > maxBodySize
+	if int64(len(body)) > maxBodySize {
+		return body, orig, nil
+	}
+	return body, nil, nil
+}
+
+// runBodyUnreadable answers 400 for a body that could not be read, whatever the
+// mode and even with the leaf disabled: it is a broken message that can be
+// neither inspected nor forwarded. It is reported under the catalog's
+// malformed-body leaf, the closest canonical name.
+func (h *Handler) runBodyUnreadable(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	d := protections.Decision{
+		Block:      true,
+		Protection: request.MalformedBody,
+		Reason:     "request body could not be read",
+		Status:     http.StatusBadRequest,
+	}
+	ac.addDecision(d)
+	return stageOutcome{block: d}
 }
 
 func (h *Handler) blockingMode() bool { return h.resolved.Mode != config.ModeDetect }
@@ -86,7 +87,7 @@ func (h *Handler) runRateLimit(ctx context.Context, _ http.ResponseWriter, r *ht
 	}
 	// Extract and Allow are interface methods that may error in future
 	// backends (e.g. Redis); current memory backend and extractors never do.
-	key, _ := h.rateExtractor.Extract(r)
+	key, _ := h.rateExtractor.Extract(r, ac.clientIP)
 	allowed, _ := h.rateLimiter.Allow(ctx, key)
 	if allowed {
 		return stageOutcome{}
@@ -121,31 +122,51 @@ func (h *Handler) runRequestValidation(ctx context.Context, w http.ResponseWrite
 	return stageOutcome{}
 }
 
-// runBodySizeGuard fires only when readBody reports the body hit its cap —
-// i.e. the request had no usable declared Content-Length (chunked
-// Transfer-Encoding or similar), so runRequestValidation's own body-size
-// check (gated on ContentLength > 0) never ran. Reuses the
-// request-validation-max-body-size canonical name: this is the same
-// protection closing the one bypass its ContentLength-based check cannot
-// see, not a separate one.
+// runUndeclaredBody applies require-content-type to a body of undeclared
+// length, which runRequestValidation cannot judge before the body is read.
+func (h *Handler) runUndeclaredBody(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	d := h.reqValidator.ValidateUndeclaredBody(r, body)
+	if !d.Block {
+		return stageOutcome{}
+	}
+	ac.addDecision(d)
+	if h.blockingMode() {
+		return stageOutcome{block: d}
+	}
+	slog.DebugContext(ctx, "detect-only: request validation", "protection", d.Protection, "reason", d.Reason)
+	return stageOutcome{}
+}
+
+// runBodySizeGuard fires when readBody reports the body hit its cap. For a
+// declared Content-Length, runRequestValidation has already refused the
+// request in blocking mode; this guard covers undeclared lengths (chunked
+// Transfer-Encoding), which that check (gated on ContentLength > 0) cannot
+// see. Reuses the request-validation-max-body-size canonical name: this is
+// the same protection closing the gap its ContentLength-based check leaves,
+// not a separate one.
 //
-// It blocks whatever the mode and even with the leaf disabled: the body was
-// only read up to the cap, and letting it through would mean either
-// buffering an unbounded body or forwarding one nothing has inspected.
+// In blocking mode with the leaf enabled the request is refused with 413. In
+// detect_only the decision is recorded and the request goes on; with the leaf
+// disabled nothing is recorded. Either way the stages then inspect only the
+// first max_body_size bytes, marked with protections.WithBodyCut, and the
+// handler streams the rest to the upstream without reading it, so memory stays
+// bounded and nothing is blocked that the operator did not ask to block.
 func (h *Handler) runBodySizeGuard(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, ac *auditCollector) stageOutcome {
+	if protections.IsDisabled(request.MaxBodySize, h.resolved.Disable) {
+		return stageOutcome{}
+	}
 	d := protections.Decision{
 		Block:      true,
 		Protection: request.MaxBodySize,
-		Reason:     fmt.Sprintf("chunked body exceeds max_body_size (%d bytes)", h.resolved.Accept.MaxBodySize),
-	}
-	// The audit entry names the leaf, which reads as a contradiction where
-	// the operator disabled it or runs the route detect-only. Say why there.
-	if protections.IsDisabled(request.MaxBodySize, h.resolved.Disable) || !h.blockingMode() {
-		slog.WarnContext(ctx, "chunked body over max_body_size refused; this applies in every mode and even with the leaf disabled, raise accept.max_body_size to allow it",
-			"protection", d.Protection, "max_body_size", h.resolved.Accept.MaxBodySize)
+		Reason:     fmt.Sprintf("body exceeds max_body_size (%d bytes)", h.resolved.Accept.MaxBodySize),
 	}
 	ac.addDecision(d)
-	return stageOutcome{block: d}
+	if h.blockingMode() {
+		return stageOutcome{block: d}
+	}
+	slog.DebugContext(ctx, "detect-only: body over max_body_size; inspecting its first bytes and streaming the rest",
+		"protection", d.Protection, "max_body_size", h.resolved.Accept.MaxBodySize)
+	return stageOutcome{}
 }
 
 // runProtocolChecks runs the native protocol-hardening checks (path
@@ -199,8 +220,8 @@ func (h *Handler) runJSONXMLBody(ctx context.Context, w http.ResponseWriter, r *
 	if len(body) == 0 {
 		return stageOutcome{}
 	}
-	ct := r.Header.Get("Content-Type")
-	if strings.Contains(ct, "json") {
+	kind := protections.ClassifyMediaType(r.Header.Get("Content-Type"))
+	if kind == protections.MediaJSON {
 		if d := h.reqValidator.ValidateJSONBody(ctx, body); d.Block {
 			ac.addDecision(d)
 			if h.blockingMode() {
@@ -209,7 +230,7 @@ func (h *Handler) runJSONXMLBody(ctx context.Context, w http.ResponseWriter, r *
 			slog.DebugContext(ctx, "detect-only: JSON body", "protection", d.Protection, "reason", d.Reason)
 		}
 	}
-	if strings.Contains(ct, "xml") {
+	if kind == protections.MediaXML {
 		if d := h.reqValidator.ValidateXMLBody(ctx, body); d.Block {
 			ac.addDecision(d)
 			if h.blockingMode() {
@@ -228,7 +249,7 @@ func (h *Handler) runMultipart(ctx context.Context, w http.ResponseWriter, r *ht
 	if !h.resolved.RunMultipartParser || len(body) == 0 {
 		return stageOutcome{}
 	}
-	if !strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if protections.ClassifyMediaType(r.Header.Get("Content-Type")) != protections.MediaMultipart {
 		return stageOutcome{}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -267,14 +288,26 @@ func (h *Handler) runOpenAPI(ctx context.Context, w http.ResponseWriter, r *http
 	if h.openAPIVal == nil {
 		return stageOutcome{}
 	}
-	d := h.openAPIVal.Validate(ctx, r)
+	// The validator reads the body and sets ContentLength and GetBody from
+	// what it read, which for a body over max_body_size is only the
+	// buffered part. It works on a copy so the request forwarded upstream
+	// keeps the client's body, framing, URL and headers.
+	vr := r.Clone(ctx)
+	vr.GetBody = nil
+	vr.Body = http.NoBody
+	if len(body) > 0 {
+		vr.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	d := h.openAPIVal.Validate(ctx, vr)
 	if !d.Block {
 		metrics.OpenAPIValidationTotal.WithLabelValues(h.resolved.ID, "pass").Inc()
 		return stageOutcome{}
 	}
 	ac.addDecision(d)
 	metrics.OpenAPIValidationTotal.WithLabelValues(h.resolved.ID, "fail").Inc()
-	if h.blockingMode() {
+	// The validator reports every finding; the mode and the route's
+	// `strict` setting decide whether it blocks.
+	if h.blockingMode() && h.openAPIVal.Strict() {
 		return stageOutcome{block: d}
 	}
 	slog.DebugContext(ctx, "detect-only: openapi", "protection", d.Protection, "reason", d.Reason)
@@ -291,7 +324,10 @@ func (h *Handler) runBase64Decoding(ctx context.Context, w http.ResponseWriter, 
 	if h.base64Stage == nil {
 		return stageOutcome{}
 	}
-	d := h.base64Stage.Evaluate(ctx, r, body)
+	// The stage sees what Coraza sees: within max_inspect_size and, for a
+	// multipart body, without the file contents Coraza is not given.
+	view := h.crsEngine.InspectionBody(r.Header.Get("Content-Type"), body, protections.BodyCut(ctx))
+	d := h.base64Stage.Evaluate(ctx, r, view)
 	if !d.Block {
 		return stageOutcome{}
 	}
@@ -435,16 +471,24 @@ func classifyUpstreamError(err error) string {
 // captured response or replaces it with a block.
 //
 // It is the post-pipeline counterpart to the request stages above:
-// it owns the response-phase audit, metrics, and block emission so
-// ServeHTTP reads as the pipeline table plus this single tail step.
-func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, next caddyhttp.Handler, upstreamElapsed *time.Duration) error {
+// it owns response-phase evaluation and block emission, and reports the
+// outcome through ro; ServeHTTP's finalize does the request accounting.
+func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, next caddyhttp.Handler, upstreamElapsed *time.Duration, ro *responseOutcome) error {
 	rw := &responseModifier{
 		ResponseWriter: w,
 		handler:        h,
 		request:        r,
 		wroteHeader:    false,
-		buf:            &bytes.Buffer{},
-		bufLimit:       int(h.resolved.Inspection.MaxInspectSize),
+		bufLimit:       int(h.resolved.Inspection.MaxResponseInspectSize),
+	}
+	// Hold the response for inspection only if a response-phase leaf is on.
+	if h.crsEngine.InspectsResponses() {
+		rw.buf = &bytes.Buffer{}
+		rw.onOverflow = func() bool { return h.inspectResponse(ctx, w, r, reqID, ac, rw, ro) }
+		// Ask the upstream only for an encoding the response phase can
+		// read back. On routes that do not inspect responses the client's
+		// Accept-Encoding is forwarded unchanged.
+		restrictAcceptEncoding(r.Header)
 	}
 	upstreamStart := time.Now()
 	upstreamCtx, upstreamSpan := startUpstreamSpan(r.Context(), upstreamSpanAttrs(r, h.resolved.Upstream)...)
@@ -475,15 +519,47 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 	if !rw.wroteHeader {
 		return nil
 	}
-
-	status, headers, respBody, ok := rw.bufferedResponse()
-	if !ok {
-		// Response overflowed the inspection cap and was streamed
-		// directly. Skip response-phase WAF.
-		return nil
+	if !ro.blocked {
+		ro.status = rw.lastStatus
 	}
 
-	res := h.crsEngine.EvaluateResponse(ctx, r, status, headers, respBody)
+	if rw.buf == nil || rw.blocked || rw.overflowFlushed {
+		// Passed through, blocked on overflow, or already evaluated.
+		return nil
+	}
+	if h.inspectResponse(ctx, w, r, reqID, ac, rw, ro) {
+		return nil
+	}
+	rw.flushBuffered()
+	return nil
+}
+
+// inspectResponse evaluates the buffered response (status and headers
+// always; the body unless it has an encoding other than gzip) and, when a
+// blocking decision results, replaces it with the WAF block. It reports
+// whether the response was replaced.
+func (h *Handler) inspectResponse(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, ac *auditCollector, rw *responseModifier, ro *responseOutcome) bool {
+	var body []byte
+	hdr := rw.bufHeader
+	switch {
+	case rw.encoded:
+		metrics.ResponseInspectionSkippedTotal.WithLabelValues(h.resolved.ID, "encoded").Inc()
+	case rw.gzipped:
+		// Evaluate the decompressed bytes; the client still receives the
+		// upstream's compressed body.
+		if body = gunzipWindow(rw.buf.Bytes(), rw.bufLimit); body == nil {
+			metrics.ResponseInspectionSkippedTotal.WithLabelValues(h.resolved.ID, "encoded").Inc()
+		} else {
+			// The rules are given plain bytes, so describe them as such:
+			// they leave the body alone when it is declared compressed.
+			hdr = hdr.Clone()
+			hdr.Del("Content-Encoding")
+			hdr.Del("Content-Length")
+		}
+	default:
+		body = rw.buf.Bytes()
+	}
+	res := h.crsEngine.EvaluateResponse(ctx, r, rw.bufStatus, hdr, body)
 	for _, d := range res.Decisions {
 		if !d.Block {
 			if d.Protection != "" {
@@ -498,12 +574,7 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 		}
 		// Blocking: replace the buffered response with the WAF block.
 		code := protections.StatusFor(d.Protection)
-		metrics.RequestsTotal.WithLabelValues(h.resolved.ID, "blocked").Inc()
-		metrics.RequestsBlockedTotal.WithLabelValues(h.resolved.ID, d.Protection).Inc()
-		for _, p := range ac.protections {
-			metrics.DetectedThreatsTotal.WithLabelValues(h.resolved.ID, p).Inc()
-		}
-		h.emitAudit(ctx, r, reqID, ac, "blocked", code)
+		*ro = responseOutcome{blocked: true, protection: d.Protection, status: code}
 		// Discard the buffered upstream response and reset the
 		// outbound header map. Without the reset the upstream's
 		// Content-Length / Content-Type carry over and corrupt the
@@ -516,9 +587,13 @@ func (h *Handler) runResponsePhase(ctx context.Context, w http.ResponseWriter, r
 			delete(hdrs, k)
 		}
 		h.writeBlock(w, reqID, code)
-		return nil
+		// On overflow the upstream is still sending, and Caddy does not
+		// flush a fixed-length response by itself: flush so the client
+		// gets the block now, not when the upstream finishes.
+		if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			slog.DebugContext(ctx, "flush block response", "err", err)
+		}
+		return true
 	}
-
-	rw.flushBuffered()
-	return nil
+	return false
 }
