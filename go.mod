@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/caddyserver/caddy/v2 v2.11.9
-	github.com/corazawaf/coraza/v3 v3.8.2
+	github.com/corazawaf/coraza/v3 v3.9.0
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/jellydator/ttlcache/v3 v3.4.1
 	github.com/prometheus/client_golang v1.25.0
